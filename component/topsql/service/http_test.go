@@ -52,10 +52,14 @@ func TestSummaryHandlerOrderBy(t *testing.T) {
 		{"snake case", "&order_by=network", query.OrderByNetwork, "", http.StatusOK},
 		{"camel case", "&orderBy=NETWORK", query.OrderByNetwork, "", http.StatusOK},
 		{"logical IO alias", "&order_by=%20LogicalIO%20", query.OrderByLogicalIO, "", http.StatusOK},
+		{"logical read", "&order_by=logical_read", query.OrderByLogicalRead, "", http.StatusOK},
+		{"logical write", "&order_by=logical_write", query.OrderByLogicalWrite, "", http.StatusOK},
+		{"block read", "&orderBy=block_read", query.OrderByBlockRead, "", http.StatusOK},
 		{"precedence", "&orderBy=cpu&order_by=network", query.OrderByCPU, "", http.StatusOK},
 		{"table", "&group_by=table&order_by=network", query.OrderByNetwork, query.AggLevelTable, http.StatusOK},
 		{"database", "&group_by=db&order_by=logical_io", query.OrderByLogicalIO, query.AggLevelDB, http.StatusOK},
 		{"region", "&group_by=region&order_by=network", query.OrderByNetwork, query.AggByRegionID, http.StatusOK},
+		{"region block read", "&group_by=region&order_by=block_read", query.OrderByBlockRead, query.AggByRegionID, http.StatusOK},
 		{"invalid order", "&order_by=invalid", "", "", http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
