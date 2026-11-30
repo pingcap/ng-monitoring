@@ -259,3 +259,30 @@ func (s *testTopSQLSuite) TestSummaryAuxiliaryAggregation() {
 		}
 	}
 }
+
+func (s *testTopSQLSuite) TestGroupedSummaryWithOneSidedSamples() {
+	const instance = "one-sided-io"
+	labels := `instance="one-sided-io",instance_type="tikv"`
+	s.importSummarySamples(fmt.Sprintf(
+		"region_network_in_bytes{%s,region_id=\"42\"} 100 %d\n"+
+			"region_network_out_bytes{%s,region_id=\"0\"} 17 %d\n"+
+			"logical_write_bytes{%s,db=\"mydb\",table=\"t1\"} 30 %d\n",
+		labels, testBaseTs*1000, labels, testBaseTs*1000, labels, testBaseTs*1000))
+
+	for _, tc := range []struct {
+		group, order string
+		want         map[string]uint64
+	}{
+		{query.AggByRegionID, query.OrderByNetwork, map[string]uint64{"42": 100, "other": 17}},
+		{query.AggLevelTable, query.OrderByLogicalIO, map[string]uint64{"t1": 30}},
+		{query.AggLevelDB, query.OrderByLogicalIO, map[string]uint64{"mydb": 30}},
+	} {
+		var items []query.SummaryByItem
+		s.Require().NoError(s.dq.SummaryBy(int(testBaseTs), int(testBaseTs), 6, 1, instance, "tikv", tc.group, &items, tc.order))
+		got := make(map[string]uint64)
+		for _, item := range items {
+			got[item.Text] = item.NetworkBytesSum + item.LogicalIoBytesSum
+		}
+		s.Equal(tc.want, got)
+	}
+}

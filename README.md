@@ -56,10 +56,13 @@ $ cat config/config.toml.example
 
 ## Top SQL By Query
 
-Summary accepts `order_by` (or `orderBy`) with `cpu` (the default), `network`, or
-`logical_io`. Network usage sums incoming and outgoing bytes; logical IO sums
-logical read and write bytes. TiKV also supports `group_by=region` alongside
-`table` and `db` aggregation.
+Summary accepts `order_by` (or `orderBy`) with `cpu` (the default), `network`,
+`logical_io`, `logical_read`, `logical_write`, or `block_read`. Network usage
+sums incoming and outgoing bytes. Logical IO sums logical read and write bytes.
+TiKV also supports `group_by=region` alongside `table` and `db` aggregation.
+TiKV reports its unselected regions as one bucket, which contributes to Other.
+For TiKV versions that report RocksDB block reads, `block_read` returns counts
+per window. Divide by the window duration in seconds to obtain reads per second.
 
 For `top > 0`, Summary ranks SQL digests by cumulative usage of the selected metric
 in the embedded VictoriaMetrics engine, then fetches the selected SQL/plan curves

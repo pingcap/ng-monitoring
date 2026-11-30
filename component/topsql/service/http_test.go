@@ -60,6 +60,9 @@ func TestSummaryHandlerOrderBy(t *testing.T) {
 		{"database", "&group_by=db&order_by=logical_io", query.OrderByLogicalIO, query.AggLevelDB, http.StatusOK},
 		{"region", "&group_by=region&order_by=network", query.OrderByNetwork, query.AggByRegionID, http.StatusOK},
 		{"region block read", "&group_by=region&order_by=block_read", query.OrderByBlockRead, query.AggByRegionID, http.StatusOK},
+		{"subsecond region window", "&group_by=region&window=500ms", "", "", http.StatusBadRequest},
+		{"zero window", "&window=0s", "", "", http.StatusBadRequest},
+		{"negative window", "&window=-1s", "", "", http.StatusBadRequest},
 		{"invalid order", "&order_by=invalid", "", "", http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -261,7 +261,11 @@ func parseAllParams(c *gin.Context) (start, end, windowSecs, top int, instance, 
 		err = err1
 		return
 	}
-	windowSecs = int(duration.Seconds())
+	if duration < time.Second {
+		err = errors.New("window must be at least one second")
+		return
+	}
+	windowSecs = int(duration / time.Second)
 
 	groupBy = c.Query("group_by")
 	return

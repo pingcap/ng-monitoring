@@ -1363,3 +1363,52 @@ func sumv(v ...[]uint64) []uint64 {
 	}
 	return res
 }
+
+func (s *testTopSQLSuite) TestRegionBlockReadRanking() {
+	for _, split := range []bool{false, true} {
+		instance := "region-read-ranking-" + strconv.FormatBool(split)
+		write := func(id uint64, offset int, counts ...uint64) {
+			var items []*rsmetering.GroupTagRecordItem
+			for i, n := range counts {
+				items = append(items, &rsmetering.GroupTagRecordItem{
+					TimestampSec: testBaseTs + uint64(6*(offset+i)), RocksdbBlockReadCount: n,
+				})
+			}
+			s.Require().NoError(s.ds.ResourceMeteringRecord(instance, "tikv", &rsmetering.ResourceUsageRecord{
+				RecordOneof: &rsmetering.ResourceUsageRecord_RegionRecord{
+					RegionRecord: &rsmetering.RegionRecord{RegionId: id, Items: items},
+				},
+			}, nil))
+		}
+		if split {
+			write(1, 0, 10)
+			write(1, 1, 0)
+		} else {
+			write(1, 0, 10, 0)
+		}
+		write(2, 0, 6, 6)
+		write(0, 0, 100, 100) // TiKV omits the ID for its native Other bucket.
+		vmstorage.Storage.DebugFlush()
+
+		for _, top := range []int{1, -1} {
+			var items []query.SummaryByItem
+			s.Require().NoError(s.dq.SummaryBy(int(testBaseTs), int(testBaseTs+6), 6, top, instance, "tikv", query.AggByRegionID, &items, query.OrderByBlockRead))
+			want := map[string]uint64{"2": 12, "other": 210}
+			if top < 0 {
+				want["1"], want["other"] = 10, 200
+			}
+			got := make(map[string]uint64)
+			for _, item := range items {
+				s.Equal(item.Text == "other", item.IsOther)
+				got[item.Text] = item.RocksdbBlockReadCountSum
+			}
+			s.Len(items, len(want))
+			s.Equal(want, got)
+		}
+	}
+
+	// Zero-only reports from older producers must still yield an empty page.
+	var items []query.SummaryByItem
+	s.Require().NoError(s.dq.SummaryBy(int(testBaseTs), int(testBaseTs+6), 6, 1, "absent-block-count", "tikv", query.AggByRegionID, &items, query.OrderByBlockRead))
+	s.Empty(items)
+}

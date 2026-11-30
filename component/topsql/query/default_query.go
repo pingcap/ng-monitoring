@@ -70,6 +70,9 @@ func NewDefaultQuery(vmselectHandler http.HandlerFunc, docDB docdb.DocDB) *Defau
 var _ Query = &DefaultQuery{}
 
 func (dq *DefaultQuery) Records(name string, startSecs, endSecs, windowSecs, top int, instance, instanceType string, fill *[]RecordItem) error {
+	if windowSecs <= 0 {
+		return fmt.Errorf("window must be greater than 0")
+	}
 	if startSecs > endSecs {
 		return nil
 	}
@@ -96,6 +99,9 @@ func (dq *DefaultQuery) Records(name string, startSecs, endSecs, windowSecs, top
 }
 
 func (dq *DefaultQuery) SummaryBy(startSecs, endSecs, windowSecs, top int, instance, instanceType, aggBy string, fill *[]SummaryByItem, orderBy string) error {
+	if windowSecs <= 0 {
+		return fmt.Errorf("window must be greater than 0")
+	}
 	if startSecs > endSecs {
 		return nil
 	}
@@ -152,6 +158,10 @@ func (dq *DefaultQuery) SummaryBy(startSecs, endSecs, windowSecs, top int, insta
 
 	for _, result := range recordsResponse.Data.Results {
 		text, _ := result.Metric[aggBy].(string)
+		if aggBy == AggByRegionID && text == "0" {
+			// Unlimited queries return TiKV's native Other group directly.
+			text = "other"
+		}
 		sumItem := SummaryByItem{
 			Text:    text,
 			IsOther: text == "other",
@@ -971,23 +981,31 @@ func buildAggregatedSummaryQuery(orderBy string, windowSecs int, instanceType, s
 		}
 		return q
 	}
+	metric := func(sql, region string) string {
+		if groupBy == AggByRegionID {
+			return region
+		}
+		return sql
+	}
 	var in, out string
 	switch NormalizeOrderBy(orderBy) {
 	case "", OrderByCPU:
-		in = store.MetricNameCPUTime
+		in = metric(store.MetricNameCPUTime, store.MetricNameRegionCPUTime)
 	case OrderByNetwork:
-		in, out = store.MetricNameNetworkInBytes, store.MetricNameNetworkOutBytes
-		if instanceType == "tidb" {
+		in = metric(store.MetricNameNetworkInBytes, store.MetricNameRegionNetworkInBytes)
+		out = metric(store.MetricNameNetworkOutBytes, store.MetricNameRegionNetworkOutBytes)
+		if instanceType == "tidb" && groupBy != AggByRegionID {
 			in, out = store.MetricNameSQLNetworkIn, store.MetricNameSQLNetworkOut
 		}
 	case OrderByLogicalIO:
-		in, out = store.MetricNameLogicalReadBytes, store.MetricNameLogicalWriteBytes
+		in = metric(store.MetricNameLogicalReadBytes, store.MetricNameRegionLogicalReadBytes)
+		out = metric(store.MetricNameLogicalWriteBytes, store.MetricNameRegionLogicalWriteBytes)
 	case OrderByLogicalRead:
-		in = store.MetricNameLogicalReadBytes
+		in = metric(store.MetricNameLogicalReadBytes, store.MetricNameRegionLogicalReadBytes)
 	case OrderByLogicalWrite:
-		in = store.MetricNameLogicalWriteBytes
+		in = metric(store.MetricNameLogicalWriteBytes, store.MetricNameRegionLogicalWriteBytes)
 	case OrderByBlockRead:
-		in = store.MetricNameRocksdbBlockReadCount
+		in = metric(store.MetricNameRocksdbBlockReadCount, store.MetricNameRegionRocksdbBlockReadCount)
 	default:
 		return "", fmt.Errorf("unknown orderBy: %s", orderBy)
 	}
@@ -1190,81 +1208,41 @@ func subtractSelectedTotal(total, selected float64) (float64, error) {
 }
 
 func buildOrderBySummaryByQuery(orderBy string, windowSecs int, instance, instanceType, aggBy string) (string, error) {
-	if aggBy == AggByRegionID {
-		switch NormalizeOrderBy(orderBy) {
-		case "", OrderByCPU:
-			return fmt.Sprintf(
-				"sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)",
-				store.MetricNameRegionCPUTime, instance, instanceType, windowSecs, aggBy,
-			), nil
-		case OrderByNetwork:
-			return fmt.Sprintf(
-				"sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d]) + sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)",
-				store.MetricNameRegionNetworkInBytes, instance, instanceType, windowSecs,
-				store.MetricNameRegionNetworkOutBytes, instance, instanceType, windowSecs,
-				aggBy,
-			), nil
-		case OrderByLogicalIO:
-			return fmt.Sprintf(
-				"sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d]) + sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)",
-				store.MetricNameRegionLogicalReadBytes, instance, instanceType, windowSecs,
-				store.MetricNameRegionLogicalWriteBytes, instance, instanceType, windowSecs,
-				aggBy,
-			), nil
-		case OrderByLogicalRead:
-			return fmt.Sprintf("sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)", store.MetricNameRegionLogicalReadBytes, instance, instanceType, windowSecs, aggBy), nil
-		case OrderByLogicalWrite:
-			return fmt.Sprintf("sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)", store.MetricNameRegionLogicalWriteBytes, instance, instanceType, windowSecs, aggBy), nil
-		case OrderByBlockRead:
-			return fmt.Sprintf("sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)", store.MetricNameRegionRocksdbBlockReadCount, instance, instanceType, windowSecs, aggBy), nil
-		default:
-			return "", fmt.Errorf("unknown orderBy: %s", orderBy)
-		}
-	}
-	switch NormalizeOrderBy(orderBy) {
-	case "", OrderByCPU:
-		return fmt.Sprintf(
-			"sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)",
-			store.MetricNameCPUTime, instance, instanceType, windowSecs, aggBy,
-		), nil
-	case OrderByNetwork:
-		in, out := store.MetricNameNetworkInBytes, store.MetricNameNetworkOutBytes
-		if instanceType == "tidb" {
-			in, out = store.MetricNameSQLNetworkIn, store.MetricNameSQLNetworkOut
-		}
-		return fmt.Sprintf(
-			"sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d]) + sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)",
-			in, instance, instanceType, windowSecs,
-			out, instance, instanceType, windowSecs,
-			aggBy,
-		), nil
-	case OrderByLogicalIO:
-		return fmt.Sprintf(
-			"sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d]) + sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)",
-			store.MetricNameLogicalReadBytes, instance, instanceType, windowSecs,
-			store.MetricNameLogicalWriteBytes, instance, instanceType, windowSecs,
-			aggBy,
-		), nil
-	case OrderByLogicalRead:
-		return fmt.Sprintf("sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)", store.MetricNameLogicalReadBytes, instance, instanceType, windowSecs, aggBy), nil
-	case OrderByLogicalWrite:
-		return fmt.Sprintf("sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)", store.MetricNameLogicalWriteBytes, instance, instanceType, windowSecs, aggBy), nil
-	case OrderByBlockRead:
-		return fmt.Sprintf("sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)", store.MetricNameRocksdbBlockReadCount, instance, instanceType, windowSecs, aggBy), nil
-	default:
-		return "", fmt.Errorf("unknown orderBy: %s", orderBy)
-	}
+	return buildAggregatedSummaryQuery(orderBy, windowSecs, instanceType, summarySelector(instance, instanceType, ""), aggBy)
 }
 
 func buildOrderBySummaryByTopQuery(orderBy string, windowSecs int, instance, instanceType, aggBy string, top int) (string, error) {
 	if top <= 0 {
 		return buildOrderBySummaryByQuery(orderBy, windowSecs, instance, instanceType, aggBy)
 	}
-	base, err := buildOrderBySummaryByQuery(orderBy, windowSecs, instance, instanceType, aggBy)
+
+	// TiKV sends evicted regions together with no region ID. NGM stores this
+	// as region_id="0". Keep these samples out of the ranking, including data
+	// written by older versions, then fold them into the generated Other.
+	extra := ""
+	if aggBy == AggByRegionID {
+		extra = `, region_id!="0"`
+	}
+	selector := summarySelector(instance, instanceType, extra)
+	base, err := buildAggregatedSummaryQuery(orderBy, windowSecs, instanceType, selector, aggBy)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("topk_avg(%d, %s, \"%s=other\")", top, base, aggBy), nil
+	if NormalizeOrderBy(orderBy) == OrderByBlockRead {
+		// Zero-only batches can be absent for compatibility with old producers.
+		// Give all observed groups the same time grid before ranking by average.
+		// The marker excludes the scalar default when the entire input is empty.
+		base = fmt.Sprintf(`label_match(label_set(%s, "observed", "1") default 0, "observed", "1")`, base)
+	}
+	ranked := fmt.Sprintf(`topk_avg(%d, %s, "%s=other")`, top, base, aggBy)
+	if aggBy != AggByRegionID {
+		return ranked, nil
+	}
+	native, err := buildAggregatedSummaryQuery(orderBy, windowSecs, instanceType, summarySelector(instance, instanceType, `, region_id="0"`), aggBy)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(`sum(%s, label_set(%s, "region_id", "other")) by (region_id)`, ranked, native), nil
 }
 
 func (dq *DefaultQuery) fillSummaryExtraFields(ctx context.Context, startSecs, endSecs int, instance, instanceType string, topDigests []string, topLimited bool, fill *[]SummaryItem) error {
