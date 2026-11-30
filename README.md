@@ -91,7 +91,8 @@ $ cat config/config.toml.example
 
 For `top > 0`, Summary ranks SQL digests by cumulative usage in the embedded
 VictoriaMetrics engine, then fetches the selected SQL/plan curves and an Other
-aggregate. Different table series for the same SQL/plan are summed. Network and
+aggregate. Different table series for the same SQL/plan are summed. Subsequent
+curve and auxiliary metric queries run with bounded concurrency. Network and
 logical IO summaries count a missing input/output or read/write side as zero.
 Large selections are batched to fit the query length limit; an oversized Other
 filter uses the overall total minus the selected totals.

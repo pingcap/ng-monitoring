@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/pingcap/ng-monitoring/component/topsql/query"
 	"github.com/pingcap/ng-monitoring/database/timeseries"
@@ -39,11 +40,13 @@ func (s *testTopSQLSuite) TestSummaryWritesBetweenTopAndTotal() {
 			initial.WriteString(line("sql_exec_count", "", "", "", 9))
 			s.importSummarySamples(initial.String())
 
+			var mu sync.Mutex
 			curveBatches, auxBatches := 0, 0
 			curveTotals, auxTotals := 0, 0
 			dq := query.NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
 				expr := r.URL.Query().Get("query")
-				s.Require().LessOrEqual(len(expr), 15*1024)
+				mu.Lock()
+				s.LessOrEqual(len(expr), 15*1024)
 				selectedFilter := strings.Contains(expr, "sql_digest=~")
 				global := !strings.Contains(expr, "sql_digest")
 				curve := r.URL.Path == "/api/v1/query_range"
@@ -57,10 +60,10 @@ func (s *testTopSQLSuite) TestSummaryWritesBetweenTopAndTotal() {
 				if global && (curve || auxiliary) {
 					if curve {
 						curveTotals++
-						s.Require().Greater(curveBatches, 1)
+						s.Greater(curveBatches, 1)
 					} else {
 						auxTotals++
-						s.Require().Greater(auxBatches, 1)
+						s.Greater(auxBatches, 1)
 					}
 					if target != "none" {
 						i := 1
@@ -74,6 +77,7 @@ func (s *testTopSQLSuite) TestSummaryWritesBetweenTopAndTotal() {
 						}
 					}
 				}
+				mu.Unlock()
 				timeseries.SelectHandler(w, r)
 			}, s.docDB)
 			var items []query.SummaryItem
@@ -140,10 +144,12 @@ func (s *testTopSQLSuite) TestSummaryLargeCPURegexp() {
 	matcher := regexp.MustCompile(`sql_digest(=~|!~)"([^"]+)"`)
 	for _, top := range []int{100, 101, 150, 200} {
 		s.Run(fmt.Sprintf("top=%d", top), func() {
+			var mu sync.Mutex
 			positive, negative := 0, 0
 			dq := query.NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
 				expr := r.URL.Query().Get("query")
-				s.Require().LessOrEqual(len(expr), 15*1024)
+				mu.Lock()
+				s.LessOrEqual(len(expr), 15*1024)
 				for _, match := range matcher.FindAllStringSubmatch(expr, -1) {
 					count := len(strings.Split(match[2], "|"))
 					s.Equal(top, count, "CPU filters fit in a single expression in these cases")
@@ -160,6 +166,7 @@ func (s *testTopSQLSuite) TestSummaryLargeCPURegexp() {
 						}
 					}
 				}
+				mu.Unlock()
 				timeseries.SelectHandler(w, r)
 			}, s.docDB)
 			var items []query.SummaryItem
