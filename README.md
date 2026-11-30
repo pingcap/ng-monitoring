@@ -92,7 +92,9 @@ $ cat config/config.toml.example
 For `top > 0`, Summary ranks SQL digests by cumulative usage in the embedded
 VictoriaMetrics engine, then fetches the selected SQL/plan curves and an Other
 aggregate. Different table series for the same SQL/plan are summed. Subsequent
-curve and auxiliary metric queries run with bounded concurrency. Network and
+curve queries run before auxiliary metrics. Independent reads within each stage
+share a limit of six active Phase 2 workers across requests. After contention for VM memory
+or query slots, unfinished reads retry once serially within the caller's budget. Network and
 logical IO summaries count a missing input/output or read/write side as zero.
 Large selections are batched to fit the query length limit; an oversized Other
 filter uses the overall total minus the selected totals.

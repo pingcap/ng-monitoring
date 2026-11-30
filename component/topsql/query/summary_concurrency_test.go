@@ -2,6 +2,7 @@ package query
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"runtime"
 	"strings"
@@ -120,16 +121,22 @@ func TestSummaryParallelPhase2AndCancelOnError(t *testing.T) {
 
 func TestSummaryEmptyPrimarySkipsAuxiliaryQueries(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		top  int
+		name   string
+		top    int
+		ranked bool
 	}{
-		{"unlimited top<=0", 0},
-		{"empty ranking top>0", 5},
+		{"unlimited top<=0", 0, false},
+		{"empty ranking top>0", 5, false},
+		{"ranked digest with empty curves", 5, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var auxCalls atomic.Int32
 			dq := NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
 				expr := r.URL.Query().Get("query")
+				if tc.ranked && strings.HasPrefix(expr, "topk(") {
+					_, _ = w.Write([]byte(`{"data":{"result":[{"metric":{"sql_digest":"aa"},"value":[100,"1"]}]}}`))
+					return
+				}
 				if strings.HasPrefix(expr, "topk(") || r.URL.Path == "/api/v1/query_range" {
 					_, _ = w.Write([]byte(`{"status":"success","data":{"result":[]}}`))
 					return
@@ -187,4 +194,75 @@ func TestSummaryLateDigestStillIncludedInOtherWhenSelectedBelowTop(t *testing.T)
 	require.NotNil(t, otherItem)
 	require.Equal(t, uint64(1000), otherItem.CPUTimeMs)
 	require.Equal(t, uint64(1100), total)
+}
+
+func TestPhase2ContentionRetriesOnlyIncompleteReads(t *testing.T) {
+	for _, rejection := range []string{
+		"total available memory for concurrent requests: 4194304 bytes",
+		"couldn't start executing the request in 1 seconds, since -search.maxConcurrentRequests=1",
+	} {
+		var successful, retried int
+		pending := make(chan struct{})
+		tasks := []func(context.Context) error{
+			func(ctx context.Context) error {
+				select {
+				case <-pending:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				successful++
+				return nil
+			},
+			func(context.Context) error {
+				retried++
+				if retried == 1 {
+					close(pending)
+					return errors.New(rejection)
+				}
+				return nil
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := runBoundedTasks(ctx, 2, tasks)
+		cancel()
+		require.NoError(t, err)
+		require.Equal(t, 1, successful)
+		require.Equal(t, 2, retried)
+	}
+}
+
+func TestPhase2PanicCancelsSibling(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ready := make(chan struct{})
+	tasks := []func(context.Context) error{
+		func(ctx context.Context) error {
+			close(ready)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		func(context.Context) error {
+			<-ready
+			panic("fixture panic")
+		},
+	}
+	require.ErrorContains(t, runBoundedTasks(ctx, 2, tasks), "worker panicked")
+	require.NoError(t, ctx.Err())
+}
+
+func TestPhase2AdmissionHonorsCancellation(t *testing.T) {
+	// Occupy every slot just as other in-flight Summary requests would.
+	for i := 0; i < cap(summarySlots); i++ {
+		summarySlots <- struct{}{}
+		defer func() { <-summarySlots }()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err := runBoundedTasks(ctx, 1, []func(context.Context) error{
+		func(context.Context) error {
+			t.Fatal("a queued query executed without a slot")
+			return nil
+		},
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
