@@ -179,3 +179,42 @@ func TestNegativeOtherDifferenceFailsQuery(t *testing.T) {
 		})
 	}
 }
+
+func TestRankingSeriesLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		vmError string
+		retry   bool
+	}{
+		{"scan", "the number of matching timeseries exceeds 10", true},
+		{"response", "the response contains more than -search.maxResponseSeries=1 time series", true},
+		{"timeout", "timeout exceeded", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			dq := NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				expr := r.URL.Query().Get("query")
+				require.Contains(t, expr, `instance="i", instance_type="tikv"`)
+				if calls == 1 {
+					require.True(t, strings.HasPrefix(expr, "topk(2,"), expr)
+					require.NotContains(t, expr, `sql_digest!=""`)
+					http.Error(w, tc.vmError, http.StatusUnprocessableEntity)
+					return
+				}
+				require.True(t, strings.HasPrefix(expr, "topk(1,"), expr)
+				require.Contains(t, expr, `sql_digest!=""`)
+				_, _ = fmt.Fprint(w, `{"data":{"result":[{"metric":{"sql_digest":"aa"},"value":[100,"10"]}]}}`)
+			}, nil)
+			digests, err := dq.fetchTopSQLDigests(context.Background(), OrderByCPU, 100, 100, 6, 1, "i", "tikv")
+			if tc.retry {
+				require.NoError(t, err)
+				require.Equal(t, []string{"aa"}, digests)
+				require.Equal(t, 2, calls)
+			} else {
+				require.ErrorContains(t, err, tc.vmError)
+				require.Equal(t, 1, calls)
+			}
+		})
+	}
+}

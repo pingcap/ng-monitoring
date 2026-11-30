@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -475,27 +476,45 @@ func (dq *DefaultQuery) fetchInstantQuery(ctx context.Context, queryStr string, 
 
 // fetchTopSQLDigests returns the top SQL digests ranked by the orderBy metric summed over
 // the points a range query on [alignStartSecs, endSecs] with step windowSecs would cover.
-// The ranking runs inside the TSDB so that only `top` series are returned.
+// The TSDB returns at most one extra candidate for the digest-less group.
 // The selection is fixed for this request. Ranking and later queries do not share
 // a read snapshot: late samples can change curves without re-ranking the selection.
 func (dq *DefaultQuery) fetchTopSQLDigests(ctx context.Context, orderBy string, alignStartSecs, endSecs, windowSecs, top int, instance, instanceType string) ([]string, error) {
 	// Each range point at t sums (t-windowSecs, t], so all points together cover
 	// (alignStartSecs-windowSecs, endSecs].
 	rangeSecs := endSecs - alignStartSecs + windowSecs
-	selector := summarySelector(instance, instanceType, `, sql_digest!=""`)
-	queryStr, err := buildTopSQLDigestsQuery(orderBy, rangeSecs, top, instanceType, selector)
-	if err != nil {
-		return nil, err
-	}
-
+	// Grouping by digest produces at most one digest-less group. Allow it to
+	// compete for an extra slot instead of scanning VM's non-empty digest index.
+	candidates := min(top, math.MaxInt-1) + 1
 	var resp sumMetricResp
-	if err := dq.fetchInstantQuery(ctx, queryStr, endSecs, windowSecs, &resp); err != nil {
-		return nil, err
+	rank := func(limit int, extraMatchers string) error {
+		selector := summarySelector(instance, instanceType, extraMatchers)
+		queryStr, err := buildTopSQLDigestsQuery(orderBy, rangeSecs, limit, instanceType, selector)
+		if err != nil {
+			return err
+		}
+		return dq.fetchInstantQuery(ctx, queryStr, endSecs, windowSecs, &resp)
+	}
+	if err := rank(candidates, ""); err != nil {
+		// Including digest-less series can cross a VM scan limit, or the extra
+		// candidate can cross the response limit. Retry only these limits with
+		// the original selector and count, within the same request budget.
+		if !strings.Contains(err.Error(), "the number of matching timeseries exceeds ") &&
+			!strings.Contains(err.Error(), "the response contains more than -search.maxResponseSeries=") {
+			return nil, err
+		}
+		if err := rank(top, `, sql_digest!=""`); err != nil {
+			return nil, err
+		}
 	}
 	digests := make([]string, 0, len(resp.Data.Results))
 	for _, r := range resp.Data.Results {
 		if r.Metric.SQLDigest != "" {
 			digests = append(digests, r.Metric.SQLDigest)
+			// VM returns an instant topk vector in descending value order.
+			if len(digests) == top {
+				break
+			}
 		}
 	}
 	return digests, nil

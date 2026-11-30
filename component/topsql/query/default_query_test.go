@@ -527,7 +527,7 @@ func TestSplitTopSQLDigestsByQueryLen(t *testing.T) {
 }
 
 func TestBuildTopSQLDigestsQuery(t *testing.T) {
-	selector := `instance="127.0.0.1:20160", instance_type="tikv", sql_digest!=""`
+	selector := `instance="127.0.0.1:20160", instance_type="tikv"`
 
 	// Single metric: one contiguous window.
 	queryStr, err := buildTopSQLDigestsQuery(OrderByCPU, 906, 5, "tikv", selector)
