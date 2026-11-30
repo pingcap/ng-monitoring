@@ -20,6 +20,7 @@ import (
 	"github.com/pingcap/ng-monitoring/database/docdb"
 	"github.com/pingcap/ng-monitoring/utils"
 
+	"github.com/VictoriaMetrics/metricsql"
 	"github.com/pingcap/log"
 	"github.com/wangjohn/quickselect"
 	"go.uber.org/zap"
@@ -372,10 +373,46 @@ func (dq *DefaultQuery) fetchQueryRange(ctx context.Context, queryStr string, st
 func (dq *DefaultQuery) fetchQuery(ctx context.Context, path string, params url.Values, target interface{}) error {
 	err := dq.executeQuery(ctx, path, params, target)
 	if dq.storageFallbackType != "" && summaryScanLimit(err) && ctx.Err() == nil {
+		params.Set("query", storageFilteredSummaryExpr(params.Get("query"), dq.storageFallbackType))
 		params.Set("extra_label", "instance_type="+dq.storageFallbackType)
 		return dq.executeQuery(ctx, path, params, target)
 	}
 	return err
+}
+
+// The caller enforces the exact type on every storage selector via extra_label.
+// Remove the now-redundant type filter and aggregation key. In particular,
+// VM reserves much more memory for a grouped sum than for an ungrouped Other
+// total, even if there is only one type. Only parse on the exceptional path.
+func storageFilteredSummaryExpr(query, instanceType string) string {
+	expr, err := metricsql.Parse(query)
+	if err != nil {
+		return query
+	}
+	filter, ok := expr.(*metricsql.FuncExpr)
+	if !ok || filter.Name != "label_match" || len(filter.Args) != 3 {
+		return query
+	}
+	label, labelOK := filter.Args[1].(*metricsql.StringExpr)
+	pattern, patternOK := filter.Args[2].(*metricsql.StringExpr)
+	if !labelOK || label.S != "instance_type" || !patternOK || pattern.S != regexp.QuoteMeta(instanceType) {
+		return query
+	}
+	sum := filter.Args[0]
+	metricsql.VisitAll(sum, func(expr metricsql.Expr) {
+		aggr, ok := expr.(*metricsql.AggrFuncExpr)
+		if !ok || aggr.Name != "sum" || aggr.Modifier.Op != "by" {
+			return
+		}
+		keys := aggr.Modifier.Args
+		if len(keys) > 0 && keys[len(keys)-1] == "instance_type" {
+			aggr.Modifier.Args = keys[:len(keys)-1]
+			if len(aggr.Modifier.Args) == 0 {
+				aggr.Modifier = metricsql.ModifierExpr{}
+			}
+		}
+	})
+	return string(sum.AppendString(nil))
 }
 
 // A wider address scan may hit a series, sample or memory limit before
@@ -389,7 +426,8 @@ func summaryScanLimit(err error) bool {
 	return strings.Contains(msg, "the number of matching timeseries exceeds ") ||
 		strings.Contains(msg, "cannot select more than -search.maxSamplesPerQuery=") ||
 		strings.Contains(msg, "samples per series; either increase -search.maxSamplesPerSeries") ||
-		strings.Contains(msg, "according to -search.maxMemoryPerQuery=")
+		strings.Contains(msg, "according to -search.maxMemoryPerQuery=") ||
+		strings.Contains(msg, "total available memory for concurrent requests:")
 }
 
 func (dq *DefaultQuery) executeQuery(ctx context.Context, path string, params url.Values, target interface{}) error {

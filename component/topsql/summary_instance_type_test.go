@@ -2,6 +2,7 @@ package topsql_test
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"strings"
 
@@ -49,5 +50,41 @@ func (s *testTopSQLSuite) TestSummarySameAddressDifferentTypes() {
 		}
 		s.Len(items, len(tc.want))
 		s.Equal(tc.want, got, "type=%q top=%d", tc.typ, tc.top)
+	}
+}
+
+func (s *testTopSQLSuite) TestSummaryMemoryLimitUsesStrictPlan() {
+	limit := flag.Lookup("search.maxMemoryPerQuery").Value
+	previous := limit.String()
+	s.Require().NoError(limit.Set("128KiB"))
+	s.T().Cleanup(func() { s.NoError(limit.Set(previous)) })
+
+	const instance = "summary-strict-plan"
+	var samples strings.Builder
+	add := func(metric, typ, digest string, value int) {
+		fmt.Fprintf(&samples, "%s{instance=%q,instance_type=%q,sql_digest=%q,plan_digest=\"01\"} %d %d\n", metric, instance, typ, digest, value, testBaseTs*1000)
+	}
+	add("cpu_time", "tikv", "aa", 10)
+	add("cpu_time", "tikv", "bb", 1)
+	add("sql_exec_count", "tikv", "aa", 1)
+	for i := 1; i <= 500; i++ {
+		digest := fmt.Sprintf("%064x", i)
+		add("cpu_time", "tidb", digest, 100)
+		add("sql_exec_count", "tikv", digest, 1)
+		add("sql_exec_count", "tidb", digest, 100)
+	}
+	s.importSummarySamples(samples.String())
+	var items []query.SummaryItem
+	s.Require().NoError(s.dq.Summary(context.Background(), int(testBaseTs), int(testBaseTs), 6, 1, instance, "tikv", &items, query.OrderByCPU))
+	s.Require().Len(items, 2)
+	for _, item := range items {
+		if item.IsOther {
+			s.Equal(uint64(1), item.CPUTimeMs)
+			s.Equal(500.0, item.ExecCountPerSec)
+		} else {
+			s.Equal("aa", item.SQLDigest)
+			s.Equal(uint64(10), item.CPUTimeMs)
+			s.Equal(1.0, item.ExecCountPerSec)
+		}
 	}
 }
