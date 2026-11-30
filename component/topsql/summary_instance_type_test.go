@@ -4,12 +4,12 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"github.com/pingcap/ng-monitoring/database/timeseries"
 	"net/http"
 	"strings"
 	"sync/atomic"
 
 	"github.com/pingcap/ng-monitoring/component/topsql/query"
+	"github.com/pingcap/ng-monitoring/database/timeseries"
 )
 
 func (s *testTopSQLSuite) TestSummarySameAddressDifferentTypes() {
