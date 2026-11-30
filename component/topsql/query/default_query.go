@@ -62,6 +62,7 @@ type DefaultQuery struct {
 	// Request-local. A By Query subquery can retry with this exact storage
 	// filter if scanning a reused address exceeds a VM resource limit.
 	storageFallbackType string
+	storageFilterType   string
 }
 
 func NewDefaultQuery(vmselectHandler http.HandlerFunc, docDB docdb.DocDB) *DefaultQuery {
@@ -212,6 +213,13 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 
 	// adjust start to make result align to end
 	alignStartSecs := endSecs - (endSecs-startSecs)/windowSecs*windowSecs
+	// The topology metric has one series per address/type, independently of the
+	// number of SQL digests. Probe its historical index before widening scans.
+	// Missing/ambiguous inventory takes the exact path. Even on the lean path
+	// the result filter remains necessary for incomplete or late topology data.
+	if !dq.hasSingleSummaryType(ctx, alignStartSecs-windowSecs, endSecs, instance, instanceType) {
+		dq.storageFilterType = instanceType
+	}
 
 	orderBy = NormalizeOrderBy(orderBy)
 
@@ -368,9 +376,22 @@ func (dq *DefaultQuery) fetchQueryRange(ctx context.Context, queryStr string, st
 	return dq.fetchQuery(ctx, "/api/v1/query_range", params, metricResponse)
 }
 
-// fetchQuery shares the request's remaining budget across TSDB calls. VM uses
-// timeout for cooperative execution checks; context also cancels queued work.
+func (dq *DefaultQuery) hasSingleSummaryType(ctx context.Context, start, end int, instance, instanceType string) bool {
+	params := url.Values{
+		"match[]": {fmt.Sprintf("instance{instance=%q}", instance)},
+		"start":   {strconv.Itoa(start)}, "end": {strconv.Itoa(end)}, "limit": {"2"},
+	}
+	var series struct {
+		Data []instancesMetricRespDataResultMetric `json:"data"`
+	}
+	err := dq.executeQuery(ctx, "/api/v1/series", params, &series)
+	return err == nil && len(series.Data) == 1 && series.Data[0].Instance == instance && series.Data[0].InstanceType == instanceType
+}
+
 func (dq *DefaultQuery) fetchQuery(ctx context.Context, path string, params url.Values, target interface{}) error {
+	if dq.storageFilterType != "" {
+		params.Set("extra_label", "instance_type="+dq.storageFilterType)
+	}
 	err := dq.executeQuery(ctx, path, params, target)
 	if dq.storageFallbackType != "" && summaryScanLimit(err) && ctx.Err() == nil {
 		params.Set("query", storageFilteredSummaryExpr(params.Get("query"), dq.storageFallbackType))

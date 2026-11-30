@@ -126,6 +126,10 @@ func TestNegativeOtherDifferenceFailsQuery(t *testing.T) {
 		t.Run(fmt.Sprintf("auxiliary=%t", auxiliary), func(t *testing.T) {
 			selectedReads, totalReads := 0, 0
 			dq := NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/series" {
+					_, _ = fmt.Fprint(w, `{"data":[]}`)
+					return
+				}
 				expr := r.URL.Query().Get("query")
 				require.LessOrEqual(t, len(expr), maxTSDBQueryBytes)
 				require.NotContains(t, expr, "sql_digest!~", "the oversized Other filter must use the fallback")

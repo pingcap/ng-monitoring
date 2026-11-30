@@ -4,7 +4,10 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"github.com/pingcap/ng-monitoring/database/timeseries"
+	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/pingcap/ng-monitoring/component/topsql/query"
 )
@@ -86,5 +89,59 @@ func (s *testTopSQLSuite) TestSummaryMemoryLimitUsesStrictPlan() {
 			s.Equal(uint64(10), item.CPUTimeMs)
 			s.Equal(1.0, item.ExecCountPerSec)
 		}
+	}
+}
+
+func (s *testTopSQLSuite) TestSummaryChoosesStorageFilterFromHistoricalTopology() {
+	for _, tc := range []struct {
+		name   string
+		types  []string
+		strict bool
+	}{
+		{"single", []string{"tikv"}, false},
+		{"reused", []string{"tikv", "tidb"}, true},
+		{"missing", nil, true},
+		{"different", []string{"tidb"}, true},
+	} {
+		s.Run(tc.name, func() {
+			address := "topology-" + tc.name
+			var data strings.Builder
+			for _, typ := range tc.types {
+				fmt.Fprintf(&data, "instance{instance=%q,instance_type=%q} 1 %d\n", address, typ, testBaseTs*1000)
+			}
+			// Unregistered or late series must never leak into results either.
+			for _, sample := range []struct {
+				typ string
+				cpu int
+			}{{"tikv", 1}, {"tidb", 99}} {
+				fmt.Fprintf(&data, "cpu_time{instance=%q,instance_type=%q,sql_digest=\"aa\"} %d %d\n", address, sample.typ, sample.cpu, testBaseTs*1000)
+			}
+			s.importSummarySamples(data.String())
+			var probes, strict, lean atomic.Int32
+			dq := query.NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/series" {
+					probes.Add(1)
+				} else if r.URL.Query().Get("extra_label") == "instance_type=tikv" {
+					strict.Add(1)
+				} else {
+					lean.Add(1)
+				}
+				timeseries.SelectHandler(w, r)
+			}, s.docDB)
+			for _, top := range []int{1, -1} {
+				var items []query.SummaryItem
+				s.Require().NoError(dq.Summary(context.Background(), int(testBaseTs)-30, int(testBaseTs), 6, top, address, "tikv", &items, query.OrderByCPU))
+				s.Require().Len(items, 1)
+				s.EqualValues(1, items[0].CPUTimeMs)
+			}
+			s.EqualValues(2, probes.Load())
+			if tc.strict {
+				s.Positive(strict.Load())
+				s.Zero(lean.Load())
+			} else {
+				s.Positive(lean.Load())
+				s.Zero(strict.Load())
+			}
+		})
 	}
 }
