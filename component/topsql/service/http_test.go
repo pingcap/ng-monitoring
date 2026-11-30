@@ -18,14 +18,16 @@ type summaryQueryStub struct {
 	onSummary func(context.Context) error
 	orderBy   string
 	groupBy   string
+	window    int
 }
 
 func (s *summaryQueryStub) Records(string, int, int, int, int, string, string, *[]query.RecordItem) error {
 	return nil
 }
 
-func (s *summaryQueryStub) Summary(ctx context.Context, _ int, _ int, _ int, _ int, _ string, _ string, _ *[]query.SummaryItem, orderBy string) error {
+func (s *summaryQueryStub) Summary(ctx context.Context, _ int, _ int, window int, _ int, _ string, _ string, _ *[]query.SummaryItem, orderBy string) error {
 	s.calls++
+	s.window = window
 	s.orderBy = orderBy
 	if s.onSummary != nil {
 		return s.onSummary(ctx)
@@ -33,8 +35,9 @@ func (s *summaryQueryStub) Summary(ctx context.Context, _ int, _ int, _ int, _ i
 	return nil
 }
 
-func (s *summaryQueryStub) SummaryBy(_ int, _ int, _ int, _ int, _ string, _ string, groupBy string, _ *[]query.SummaryByItem, orderBy string) error {
+func (s *summaryQueryStub) SummaryBy(_ int, _ int, window int, _ int, _ string, _ string, groupBy string, _ *[]query.SummaryByItem, orderBy string) error {
 	s.calls++
+	s.window = window
 	s.orderBy = orderBy
 	s.groupBy = groupBy
 	return nil
@@ -60,10 +63,13 @@ func TestSummaryHandlerOrderBy(t *testing.T) {
 		{"database", "&group_by=db&order_by=logical_io", query.OrderByLogicalIO, query.AggLevelDB, http.StatusOK},
 		{"region", "&group_by=region&order_by=network", query.OrderByNetwork, query.AggByRegionID, http.StatusOK},
 		{"region block read", "&group_by=region&order_by=block_read", query.OrderByBlockRead, query.AggByRegionID, http.StatusOK},
-		{"subsecond region window", "&group_by=region&window=500ms", "", "", http.StatusBadRequest},
+		{"subsecond region window", "&group_by=region&window=500ms", query.OrderByCPU, query.AggByRegionID, http.StatusOK},
 		{"zero window", "&window=0s", "", "", http.StatusBadRequest},
 		{"negative window", "&window=-1s", "", "", http.StatusBadRequest},
-		{"invalid order", "&order_by=invalid", "", "", http.StatusBadRequest},
+		{"invalid order", "&order_by=invalid", query.OrderByCPU, "", http.StatusOK},
+		{"unknown camel case", "&orderBy=unavailable&group_by=table", query.OrderByCPU, query.AggLevelTable, http.StatusOK},
+		{"subsecond query window", "&window=1ns", query.OrderByCPU, "", http.StatusOK},
+		{"invalid duration", "&window=oops", "", "", http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := &summaryQueryStub{}
@@ -79,6 +85,9 @@ func TestSummaryHandlerOrderBy(t *testing.T) {
 				require.Zero(t, stub.calls)
 			} else {
 				require.Equal(t, 1, stub.calls)
+				if tc.name == "subsecond region window" || tc.name == "subsecond query window" {
+					require.Equal(t, 1, stub.window)
+				}
 			}
 		})
 	}

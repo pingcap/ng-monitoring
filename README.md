@@ -63,6 +63,9 @@ TiKV also supports `group_by=region` alongside `table` and `db` aggregation.
 TiKV reports its unselected regions as one bucket, which contributes to Other.
 For TiKV versions that report RocksDB block reads, `block_read` returns counts
 per window. Divide by the window duration in seconds to obtain reads per second.
+Unrecognized sort values use CPU for compatibility with older clients. Top SQL
+uses whole-second windows and rounds positive windows shorter than one second
+up to one second. A zero, negative, or malformed window returns HTTP 400.
 
 For `top > 0`, Summary ranks SQL digests by cumulative usage of the selected metric
 in the embedded VictoriaMetrics engine, then fetches the selected SQL/plan curves

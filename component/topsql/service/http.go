@@ -97,17 +97,11 @@ func (s *Service) summaryHandler(c *gin.Context) {
 		rawOrderBy = c.Query("order_by")
 	}
 	orderBy := query.NormalizeOrderBy(rawOrderBy)
-	if orderBy == "" {
-		orderBy = query.OrderByCPU
-	}
 	switch orderBy {
-	case query.OrderByCPU, query.OrderByNetwork, query.OrderByLogicalIO, query.OrderByLogicalRead, query.OrderByLogicalWrite, query.OrderByBlockRead:
+	case query.OrderByNetwork, query.OrderByLogicalIO, query.OrderByLogicalRead, query.OrderByLogicalWrite, query.OrderByBlockRead:
 	default:
-		c.JSON(http.StatusBadRequest, gin.H{
-			"status":  "error",
-			"message": "invalid orderBy, allowed: cpu, network, logical_io, logical_read, logical_write, block_read",
-		})
-		return
+		// Older customer builds ignored the sort parameter and returned CPU.
+		orderBy = query.OrderByCPU
 	}
 	switch groupBy {
 	case query.AggLevelTable:
@@ -261,11 +255,11 @@ func parseAllParams(c *gin.Context) (start, end, windowSecs, top int, instance, 
 		err = err1
 		return
 	}
-	if duration < time.Second {
-		err = errors.New("window must be at least one second")
+	if duration <= 0 {
+		err = errors.New("window must be positive")
 		return
 	}
-	windowSecs = int(duration / time.Second)
+	windowSecs = max(1, int(duration/time.Second))
 
 	groupBy = c.Query("group_by")
 	return
