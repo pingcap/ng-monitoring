@@ -71,6 +71,9 @@ func TestSummaryParallelPhase2AndCancelOnError(t *testing.T) {
 		prev := runtime.GOMAXPROCS(4)
 		defer runtime.GOMAXPROCS(prev)
 
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		const failure = "injected sql_exec_count failure"
 		var canceledSibling atomic.Bool
 		var siblingEntered atomic.Bool
 		siblingReady := make(chan struct{})
@@ -86,16 +89,17 @@ func TestSummaryParallelPhase2AndCancelOnError(t *testing.T) {
 				siblingEntered.Store(true)
 				readyOnce.Do(func() { close(siblingReady) })
 				<-r.Context().Done()
-				canceledSibling.Store(true)
+				canceledSibling.Store(r.Context().Err() == context.Canceled && ctx.Err() == nil)
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
 			if strings.Contains(expr, "sql_exec_count") {
 				select {
 				case <-siblingReady:
-				case <-time.After(2 * time.Second):
+				case <-r.Context().Done():
+					return
 				}
-				w.WriteHeader(http.StatusInternalServerError)
+				http.Error(w, failure, http.StatusInternalServerError)
 				return
 			}
 			if r.URL.Path == "/api/v1/query_range" {
@@ -105,14 +109,12 @@ func TestSummaryParallelPhase2AndCancelOnError(t *testing.T) {
 			_, _ = w.Write([]byte(`{"status":"success","data":{"result":[]}}`))
 		}, nil)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
 		var items []SummaryItem
 		err := dq.Summary(ctx, 100, 100, 6, 5, "instance", "tikv", &items, OrderByCPU)
-		require.Error(t, err)
+		require.EqualError(t, err, failure+"\n")
 		require.Empty(t, items)
 		require.True(t, siblingEntered.Load())
-		require.True(t, canceledSibling.Load(), "phase 2 error must cancel sibling request contexts")
+		require.True(t, canceledSibling.Load(), "sibling must observe cancellation before the parent deadline")
 	})
 }
 

@@ -114,11 +114,18 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 }
 
 func (s *testTopSQLSuite) importSummarySamples(lines string) {
+	s.Require().NoError(writeSummarySamples(lines))
+}
+
+func writeSummarySamples(lines string) error {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/import/prometheus", strings.NewReader(lines))
 	w := httptest.NewRecorder()
 	timeseries.InsertHandler(w, req)
-	s.Require().Equal(http.StatusNoContent, w.Code, w.Body.String())
+	if w.Code != http.StatusNoContent {
+		return fmt.Errorf("sample import returned HTTP %d: %s", w.Code, w.Body.String())
+	}
 	vmstorage.Storage.DebugFlush()
+	return nil
 }
 
 func (s *testTopSQLSuite) TestSummaryUnlimitedTableAggregation() {

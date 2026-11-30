@@ -43,10 +43,13 @@ func (s *testTopSQLSuite) TestSummaryWritesBetweenTopAndTotal() {
 			var mu sync.Mutex
 			curveBatches, auxBatches := 0, 0
 			curveTotals, auxTotals := 0, 0
-			dq := query.NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+			updateFixture := func(r *http.Request) error {
 				expr := r.URL.Query().Get("query")
 				mu.Lock()
-				s.LessOrEqual(len(expr), 15*1024)
+				defer mu.Unlock()
+				if len(expr) > 15*1024 {
+					return fmt.Errorf("query exceeds byte budget: %d", len(expr))
+				}
 				selectedFilter := strings.Contains(expr, "sql_digest=~")
 				global := !strings.Contains(expr, "sql_digest")
 				curve := r.URL.Path == "/api/v1/query_range"
@@ -60,10 +63,14 @@ func (s *testTopSQLSuite) TestSummaryWritesBetweenTopAndTotal() {
 				if global && (curve || auxiliary) {
 					if curve {
 						curveTotals++
-						s.Greater(curveBatches, 1)
+						if curveBatches <= 1 {
+							return fmt.Errorf("curve total after only %d selected batches", curveBatches)
+						}
 					} else {
 						auxTotals++
-						s.Greater(auxBatches, 1)
+						if auxBatches <= 1 {
+							return fmt.Errorf("auxiliary total after only %d selected batches", auxBatches)
+						}
 					}
 					if target != "none" {
 						i := 1
@@ -71,13 +78,18 @@ func (s *testTopSQLSuite) TestSummaryWritesBetweenTopAndTotal() {
 							i = top + 1
 						}
 						if curve {
-							s.importSummarySamples(line("network_in_bytes", digest(i), "bb", "late", 20) + line("network_out_bytes", digest(i), "bb", "late", 0))
-						} else {
-							s.importSummarySamples(line("sql_exec_count", digest(i), "aa", "late", 20))
+							return writeSummarySamples(line("network_in_bytes", digest(i), "bb", "late", 20) + line("network_out_bytes", digest(i), "bb", "late", 0))
 						}
+						return writeSummarySamples(line("sql_exec_count", digest(i), "aa", "late", 20))
 					}
 				}
-				mu.Unlock()
+				return nil
+			}
+			dq := query.NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+				if err := updateFixture(r); err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
 				timeseries.SelectHandler(w, r)
 			}, s.docDB)
 			var items []query.SummaryItem
