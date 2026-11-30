@@ -28,6 +28,18 @@ func (summaryTestMetaDB) QueryPlanMeta(context.Context, string) (string, string,
 	return "", "", nil
 }
 
+// Only data queries participate in the simulated phase-two work.
+func newSummaryQueryFixture(handler http.HandlerFunc, db docdb.DocDB) *DefaultQuery {
+	return NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/query", "/api/v1/query_range":
+			handler(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}, db)
+}
+
 func TestSummaryParallelPhase2AndCancelOnError(t *testing.T) {
 	t.Run("phase 2 queries overlap concurrently", func(t *testing.T) {
 		prev := runtime.GOMAXPROCS(4)
@@ -37,7 +49,7 @@ func TestSummaryParallelPhase2AndCancelOnError(t *testing.T) {
 		bothStarted := make(chan struct{})
 		var closeOnce sync.Once
 
-		dq := NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+		dq := newSummaryQueryFixture(func(w http.ResponseWriter, r *http.Request) {
 			expr := r.URL.Query().Get("query")
 			if strings.HasPrefix(expr, "topk(") {
 				_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"metric":{"sql_digest":"sql1"},"value":[100,"10"]}]}}`))
@@ -80,7 +92,7 @@ func TestSummaryParallelPhase2AndCancelOnError(t *testing.T) {
 		siblingReady := make(chan struct{})
 		var readyOnce sync.Once
 
-		dq := NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+		dq := newSummaryQueryFixture(func(w http.ResponseWriter, r *http.Request) {
 			expr := r.URL.Query().Get("query")
 			if strings.HasPrefix(expr, "topk(") {
 				_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"metric":{"sql_digest":"sql1"},"value":[100,"10"]}]}}`))
@@ -131,7 +143,7 @@ func TestSummaryEmptyPrimarySkipsAuxiliaryQueries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var auxCalls atomic.Int32
-			dq := NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+			dq := newSummaryQueryFixture(func(w http.ResponseWriter, r *http.Request) {
 				expr := r.URL.Query().Get("query")
 				if tc.ranked && strings.HasPrefix(expr, "topk(") {
 					_, _ = w.Write([]byte(`{"data":{"result":[{"metric":{"sql_digest":"aa"},"value":[100,"1"]}]}}`))
@@ -155,7 +167,7 @@ func TestSummaryEmptyPrimarySkipsAuxiliaryQueries(t *testing.T) {
 
 func TestSummaryLateDigestStillIncludedInOtherWhenSelectedBelowTop(t *testing.T) {
 	var otherMainQueries, otherAuxQueries atomic.Int32
-	dq := NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+	dq := newSummaryQueryFixture(func(w http.ResponseWriter, r *http.Request) {
 		expr := r.URL.Query().Get("query")
 		if strings.HasPrefix(expr, "topk(") {
 			// Only 1 digest ranked even though top=5.
@@ -265,4 +277,53 @@ func TestPhase2AdmissionHonorsCancellation(t *testing.T) {
 		},
 	})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestSummarySingleWorkerContention(t *testing.T) {
+	for i := 0; i < cap(summarySlots)-1; i++ {
+		summarySlots <- struct{}{}
+		defer func() { <-summarySlots }()
+	}
+	for _, persistent := range []bool{false, true} {
+		completed, attempts := 0, 0
+		err := runBoundedTasks(context.Background(), 2, []func(context.Context) error{
+			func(context.Context) error { completed++; return nil },
+			func(context.Context) error {
+				attempts++
+				if attempts == 1 || persistent {
+					return errors.New("total available memory for concurrent requests: 4 MiB")
+				}
+				return nil
+			},
+		})
+		require.Equal(t, 1, completed)
+		require.Equal(t, 2, attempts)
+		if persistent {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+		}
+	}
+}
+
+func TestSummaryPrimaryRespectsOccupiedSlots(t *testing.T) {
+	for i := 0; i < cap(summarySlots); i++ {
+		summarySlots <- struct{}{}
+		defer func() { <-summarySlots }()
+	}
+	for _, top := range []int{-1, 5} {
+		var ranges int
+		dq := newSummaryQueryFixture(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/query_range" {
+				ranges++
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"result":[]}}`))
+		}, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		var items []SummaryItem
+		err := dq.Summary(ctx, 100, 100, 6, top, "instance", "tikv", &items, OrderByCPU)
+		cancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Zero(t, ranges)
+	}
 }

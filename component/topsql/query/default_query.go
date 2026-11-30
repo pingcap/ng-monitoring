@@ -250,7 +250,12 @@ reserve:
 	if workers == 1 {
 		for _, task := range tasks {
 			if err := runSummaryTask(ctx, task); err != nil {
-				return err
+				if !summaryVMContention(err) {
+					return err
+				}
+				if err := runSummaryTask(ctx, task); err != nil {
+					return err
+				}
 			}
 		}
 		return ctx.Err()
@@ -343,6 +348,11 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 		auxMaps[i] = sumMapP.Get()
 		defer sumMapP.Put(auxMaps[i])
 	}
+	fetchPrimary := func(query string, result *recordsMetricResp) error {
+		return runBoundedTasks(ctx, 1, []func(context.Context) error{func(ctx context.Context) error {
+			return dq.fetchQueryRange(ctx, query, alignStartSecs, endSecs, windowSecs, result)
+		}})
+	}
 	var topDigests []string
 	if top <= 0 {
 		// Every digest is returned, but tables must still be summed into one
@@ -352,7 +362,7 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 			return err
 		}
 		var recordsResponse recordsMetricResp
-		if err := dq.fetchQueryRange(ctx, queryStr, alignStartSecs, endSecs, windowSecs, &recordsResponse); err != nil {
+		if err := fetchPrimary(queryStr, &recordsResponse); err != nil {
 			return err
 		}
 		if len(recordsResponse.Data.Results) == 0 {
@@ -377,7 +387,7 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 				return err
 			}
 			var resp recordsMetricResp
-			if err := dq.fetchQueryRange(ctx, queryStr, alignStartSecs, endSecs, windowSecs, &resp); err != nil {
+			if err := fetchPrimary(queryStr, &resp); err != nil {
 				return err
 			}
 			if len(resp.Data.Results) == 0 {
