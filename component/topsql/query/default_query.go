@@ -1268,16 +1268,17 @@ func (dq *DefaultQuery) buildTopSummaryTasks(ctx context.Context, orderBy string
 			return nil, err
 		}
 	}
+	// A task may retry after VM contention. Advance only after a successful
+	// fetch, including an empty response, so completed batches are read once.
 	fetchSelected := func(ctx context.Context) error {
-		var selected []recordsMetricRespDataResult
-		for _, q := range batchQueries {
+		for len(batchQueries) > 0 {
 			var resp recordsMetricResp
-			if err := dq.fetchQueryRange(ctx, q, alignStartSecs, endSecs, windowSecs, &resp); err != nil {
+			if err := dq.fetchQueryRange(ctx, batchQueries[0], alignStartSecs, endSecs, windowSecs, &resp); err != nil {
 				return err
 			}
-			selected = append(selected, resp.Data.Results...)
+			out.topResults = append(out.topResults, resp.Data.Results...)
+			batchQueries = batchQueries[1:]
 		}
-		out.topResults = selected
 		return nil
 	}
 

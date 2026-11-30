@@ -327,3 +327,50 @@ func TestSummaryPrimaryRespectsOccupiedSlots(t *testing.T) {
 		require.Zero(t, ranges)
 	}
 }
+
+func TestOversizedOtherRetryKeepsSelectedBatches(t *testing.T) {
+	digests := make([]string, 300)
+	for i := range digests {
+		digests[i] = digestLabel(i)
+	}
+	for _, failAt := range []string{"second selected batch", "total"} {
+		t.Run(failAt, func(t *testing.T) {
+			seen := map[string]int{}
+			attempts, totals := 0, 0
+			dq := NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+				expr := r.URL.Query().Get("query")
+				if strings.Contains(expr, "sql_digest=~") {
+					seen[expr]++
+					attempts++
+					if failAt == "second selected batch" && attempts == 2 {
+						http.Error(w, "total available memory for concurrent requests: 42", 422)
+						return
+					}
+					_, _ = w.Write([]byte(`{"data":{"result":[{"metric":{"sql_digest":"aa"},"values":[[100,"1"]]}]}}`))
+				} else {
+					totals++
+					if failAt == "total" && totals == 1 {
+						http.Error(w, "total available memory for concurrent requests: 42", 422)
+						return
+					}
+					_, _ = w.Write([]byte(`{"data":{"result":[{"metric":{},"values":[[100,"100"]]}]}}`))
+				}
+			}, nil)
+			var out topSummaryFetch
+			tasks, err := dq.buildTopSummaryTasks(context.Background(), OrderByCPU, 100, 100, 6, "instance", "tikv", digests, &out)
+			require.NoError(t, err)
+			require.Len(t, tasks, 1)
+			require.NoError(t, runBoundedTasks(context.Background(), 2, tasks))
+			require.Greater(t, len(seen), 1)
+			require.Len(t, out.topResults, len(seen))
+			require.Len(t, out.otherResults, 1)
+			if failAt == "total" {
+				require.Equal(t, len(seen), attempts)
+				require.Equal(t, 2, totals)
+			} else {
+				require.Equal(t, len(seen)+1, attempts)
+				require.Equal(t, 1, totals)
+			}
+		})
+	}
+}
