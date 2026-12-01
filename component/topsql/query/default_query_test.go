@@ -50,7 +50,7 @@ func TestBuildDetailedIOSummaryQueries(t *testing.T) {
 		t.Run(testCase.orderBy, func(t *testing.T) {
 			query, err := buildOrderBySummaryQuery(testCase.orderBy, windowSecs, instance, instanceType)
 			require.NoError(t, err)
-			require.Equal(t, "sum(sum_over_time("+testCase.metricName+"{instance=\"127.0.0.1:20160\", instance_type=\"tikv\"}[60])) by (sql_digest, plan_digest)", query)
+			require.Equal(t, `label_match(sum(sum_over_time(`+testCase.metricName+`{instance="127.0.0.1:20160"}[60])) by (sql_digest, plan_digest, instance_type), "instance_type", "tikv")`, query)
 
 			query, err = buildOrderBySummaryByQuery(testCase.orderBy, windowSecs, instance, instanceType, AggLevelTable)
 			require.NoError(t, err)
@@ -520,7 +520,7 @@ func TestSplitTopSQLDigestsByQueryLen(t *testing.T) {
 }
 
 func TestBuildTopSQLDigestsQuery(t *testing.T) {
-	selector := `instance="127.0.0.1:20160", instance_type="tikv", sql_digest!=""`
+	selector := `instance="127.0.0.1:20160", instance_type="tikv"`
 
 	// Single metric: one contiguous window.
 	queryStr, err := buildTopSQLDigestsQuery(OrderByCPU, 906, 5, "tikv", selector)
