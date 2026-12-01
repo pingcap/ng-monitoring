@@ -88,6 +88,21 @@ func (s *Service) summaryHandler(c *gin.Context) {
 		})
 		return
 	}
+
+	// Keep backward/forward compatibility:
+	// - old clients may use `orderBy`
+	// - some clients (including the UI) use `order_by`
+	rawOrderBy := c.Query("orderBy")
+	if rawOrderBy == "" {
+		rawOrderBy = c.Query("order_by")
+	}
+	orderBy := query.NormalizeOrderBy(rawOrderBy)
+	switch orderBy {
+	case query.OrderByNetwork, query.OrderByLogicalIO, query.OrderByLogicalRead, query.OrderByLogicalWrite, query.OrderByBlockRead:
+	default:
+		// Older customer builds ignored the sort parameter and returned CPU.
+		orderBy = query.OrderByCPU
+	}
 	switch groupBy {
 	case query.AggLevelTable:
 		if instanceType == "tidb" {
@@ -99,7 +114,7 @@ func (s *Service) summaryHandler(c *gin.Context) {
 		}
 		items := summaryByItemP.Get()
 		defer summaryByItemP.Put(items)
-		err = s.query.SummaryBy(start, end, windowSecs, top, instance, instanceType, query.AggLevelTable, items)
+		err = s.query.SummaryBy(start, end, windowSecs, top, instance, instanceType, query.AggLevelTable, items, orderBy)
 		if err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{
 				"status":  "error",
@@ -121,7 +136,29 @@ func (s *Service) summaryHandler(c *gin.Context) {
 		}
 		items := summaryByItemP.Get()
 		defer summaryByItemP.Put(items)
-		err = s.query.SummaryBy(start, end, windowSecs, top, instance, instanceType, query.AggLevelDB, items)
+		err = s.query.SummaryBy(start, end, windowSecs, top, instance, instanceType, query.AggLevelDB, items, orderBy)
+		if err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"status":  "error",
+				"message": err.Error(),
+			})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"status":  "ok",
+			"data_by": items,
+		})
+	case query.AggLevelRegion:
+		if instanceType == "tidb" {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  "error",
+				"message": "region summary is not supported for tidb",
+			})
+			return
+		}
+		items := summaryByItemP.Get()
+		defer summaryByItemP.Put(items)
+		err = s.query.SummaryBy(start, end, windowSecs, top, instance, instanceType, query.AggByRegionID, items, orderBy)
 		if err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{
 				"status":  "error",
@@ -136,7 +173,7 @@ func (s *Service) summaryHandler(c *gin.Context) {
 	default:
 		items := summaryBySqlP.Get()
 		defer summaryBySqlP.Put(items)
-		err = s.query.Summary(c.Request.Context(), start, end, windowSecs, top, instance, instanceType, items)
+		err = s.query.Summary(c.Request.Context(), start, end, windowSecs, top, instance, instanceType, items, orderBy)
 		if err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{
 				"status":  "error",
@@ -218,7 +255,11 @@ func parseAllParams(c *gin.Context) (start, end, windowSecs, top int, instance, 
 		err = err1
 		return
 	}
-	windowSecs = int(duration.Seconds())
+	if duration <= 0 {
+		err = errors.New("window must be positive")
+		return
+	}
+	windowSecs = max(1, int(duration/time.Second))
 
 	groupBy = c.Query("group_by")
 	return

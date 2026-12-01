@@ -56,20 +56,34 @@ $ cat config/config.toml.example
 
 ## Top SQL By Query
 
-For `top > 0`, Summary ranks SQL digests by cumulative CPU usage in the embedded
-VictoriaMetrics engine, then fetches the selected SQL/plan curves and an Other
-<<<<<<< HEAD
-aggregate. Different table series for the same SQL/plan are summed.
-=======
-aggregate. Different table series for the same SQL/plan are summed. Subsequent
-curve queries run before auxiliary metrics. Independent reads within each stage
-share half of VM’s configured `search.maxConcurrentRequests` across requests, rounded down
-and bounded to one through six slots. Each request also keeps its own fan-out limit. After contention for VM memory
-or query slots, unfinished reads retry once serially within the caller's budget. Network and
-logical IO summaries count a missing input/output or read/write side as zero.
->>>>>>> 3675ba5 (topsql: parallelize Summary phase-2 TSDB queries with bounded concurrency (#401))
+Summary accepts `order_by` (or `orderBy`) with `cpu` (the default), `network`,
+`logical_io`, `logical_read`, `logical_write`, or `block_read`. Network usage
+sums incoming and outgoing bytes. Logical IO sums logical read and write bytes.
+TiKV also supports `group_by=region` alongside `table` and `db` aggregation.
+TiKV reports its unselected regions as one bucket, which contributes to Other.
+For TiKV versions that report RocksDB block reads, `block_read` returns counts
+per window. Divide by the window duration in seconds to obtain reads per second.
+Unrecognized sort values use CPU for compatibility with older clients. Top SQL
+uses whole-second windows and rounds positive windows shorter than one second
+up to one second. A zero, negative, or malformed window returns HTTP 400.
+
+For `top > 0`, Summary ranks SQL digests by cumulative usage of the selected metric
+in the embedded VictoriaMetrics engine, then fetches the selected SQL/plan curves
+and an Other aggregate. Primary curves are read before auxiliary metrics. Independent reads
+within each stage share half of VM’s configured `search.maxConcurrentRequests` across requests, rounded down
+and bounded to one through six slots.
+After contention for VM memory or query slots, unfinished reads retry once serially
+within the caller's budget. Different table series for the same SQL/plan are summed.
+Network and logical IO summaries count a missing input/output or read/write side
+as zero.
 Large selections are batched to fit the query length limit; an oversized Other
 filter uses the overall total minus the selected totals.
+
+By Query checks the low-cardinality `instance` topology series for the requested
+address and historical interval. When only the requested type is registered,
+VM can scan by address and filter the grouped results by type. Missing, ambiguous
+or unavailable topology uses an exact storage type filter from the first read.
+The result filter also isolates samples arriving ahead of topology updates.
 
 Ranking and subsequent reads do not share a snapshot. The selected SQL set stays
 fixed for a request, while late samples can change its curves, plans, and Other.
