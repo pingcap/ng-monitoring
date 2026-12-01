@@ -72,18 +72,22 @@ func TestQueryRemainingCallerDeadline(t *testing.T) {
 }
 
 func TestSummaryStopsAfterQueuedQuery(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	calls := 0
-	dq := NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		<-r.Context().Done()
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}, nil)
-	var items []SummaryItem
-	require.ErrorIs(t, dq.Summary(ctx, 1, 10, 6, 5, "instance", "tikv", &items), context.DeadlineExceeded)
-	require.Equal(t, 1, calls, "ranking timeout must prevent timeline and auxiliary queries")
-	require.Empty(t, items)
+	for _, orderBy := range []string{OrderByCPU, OrderByNetwork, OrderByLogicalIO} {
+		t.Run(orderBy, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			calls := 0
+			dq := NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				<-r.Context().Done()
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}, nil)
+			var items []SummaryItem
+			require.ErrorIs(t, dq.Summary(ctx, 1, 10, 6, 5, "instance", "tikv", &items, orderBy), context.DeadlineExceeded)
+			require.Equal(t, 1, calls, "ranking timeout must prevent timeline and auxiliary queries")
+			require.Empty(t, items)
+		})
+	}
 }
 
 type cancelMetadataDB struct {
@@ -175,7 +179,7 @@ func TestNegativeOtherDifferenceFailsQuery(t *testing.T) {
 				require.False(t, hasOther)
 			} else {
 				var items []SummaryItem
-				err := dq.Summary(context.Background(), 100, 100, 6, len(digests), "instance", "tikv", &items)
+				err := dq.Summary(context.Background(), 100, 100, 6, len(digests), "instance", "tikv", &items, OrderByCPU)
 				require.ErrorContains(t, err, "total is smaller than selected")
 				require.Empty(t, items, "do not return a successful response with a silently dropped negative point")
 			}
@@ -185,7 +189,6 @@ func TestNegativeOtherDifferenceFailsQuery(t *testing.T) {
 	}
 }
 
-<<<<<<< HEAD
 // Keep the label length the same as the store's hex-encoded SHA-256 digest.
 func digestLabel(i int) string {
 	return fmt.Sprintf("%064x", i)
@@ -205,7 +208,8 @@ func TestSubtractSelectedTotalRounding(t *testing.T) {
 
 	_, err = subtractSelectedTotal(9, 10)
 	require.ErrorContains(t, err, "total is smaller than selected")
-=======
+}
+
 func TestRankingSeriesLimits(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -284,5 +288,4 @@ func TestSummaryTypeScanLimitRetry(t *testing.T) {
 			}
 		})
 	}
->>>>>>> dfbecf1 (topsql: reduce By Query index scans while preserving instance type isolation (#399))
 }

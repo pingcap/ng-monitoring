@@ -2,13 +2,15 @@ package query
 
 import (
 	"sort"
+	"strconv"
+	"strings"
 	"testing"
+
+	"github.com/pingcap/ng-monitoring/component/topsql/store"
 
 	"github.com/stretchr/testify/require"
 )
 
-<<<<<<< HEAD
-=======
 func TestNormalizeOrderBy(t *testing.T) {
 	testCases := []struct {
 		input    string
@@ -61,7 +63,6 @@ func TestBuildDetailedIOSummaryQueries(t *testing.T) {
 	}
 }
 
->>>>>>> dfbecf1 (topsql: reduce By Query index scans while preserving instance type isolation (#399))
 func TestKeepTopK(t *testing.T) {
 	sqlGroups := []sqlGroup{{
 		sqlDigest: "sql0",
@@ -409,14 +410,6 @@ var _ sort.Interface = sqlGroupSlice{}
 func (s sqlGroupSlice) Len() int           { return len(s) }
 func (s sqlGroupSlice) Less(i, j int) bool { return s[i].sqlDigest < s[j].sqlDigest }
 func (s sqlGroupSlice) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }
-<<<<<<< HEAD
-=======
-
-// digestLabel returns a digest whose VM label form (hex-encoded by the store) is 64
-// characters, matching real TiDB SQL digests.
-func digestLabel(i int) string {
-	return fmt.Sprintf("%064x", i)
-}
 
 func TestSplitTopSQLDigestsByQueryLen(t *testing.T) {
 	const instance = "127.0.0.1:20160"
@@ -603,4 +596,3 @@ func TestSubtractSelectedTotalZero(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, other)
 }
->>>>>>> dfbecf1 (topsql: reduce By Query index scans while preserving instance type isolation (#399))

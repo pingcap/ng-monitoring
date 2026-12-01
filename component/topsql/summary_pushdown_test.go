@@ -6,15 +6,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"time"
 
 	"github.com/pingcap/ng-monitoring/component/topsql/query"
 	"github.com/pingcap/ng-monitoring/database/timeseries"
+	"github.com/pingcap/ng-monitoring/utils"
 
+	"github.com/VictoriaMetrics/VictoriaMetrics/app/vmselect/promql"
+	"github.com/VictoriaMetrics/VictoriaMetrics/app/vmselect/searchutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/app/vmstorage"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/querytracer"
 )
 
-<<<<<<< HEAD
-=======
 func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 	for _, tc := range []struct {
 		order, instanceType, in, out string
@@ -106,7 +109,6 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 	}
 }
 
->>>>>>> dfbecf1 (topsql: reduce By Query index scans while preserving instance type isolation (#399))
 func (s *testTopSQLSuite) importSummarySamples(lines string) {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/import/prometheus", strings.NewReader(lines))
 	w := httptest.NewRecorder()
@@ -116,30 +118,44 @@ func (s *testTopSQLSuite) importSummarySamples(lines string) {
 }
 
 func (s *testTopSQLSuite) TestSummaryUnlimitedTableAggregation() {
-	line := func(sql, plan, table string, offset, value int) string {
-		return fmt.Sprintf("cpu_time{instance=\"unlimited-tables\",instance_type=\"tikv\",sql_digest=%q,plan_digest=%q,table=%q} %d %d\n", sql, plan, table, value, (testBaseTs+uint64(offset))*1000)
-	}
-	s.importSummarySamples(line("aa", "11", "t1", 0, 10) + line("aa", "11", "t2", 0, 20) +
-		line("aa", "11", "t1", 6, 3) + line("aa", "11", "t2", 6, 4) +
-		line("aa", "22", "t1", 0, 5) + line("", "", "", 0, 2))
-	for _, top := range []int{0, -1} {
-		var items []query.SummaryItem
-		s.Require().NoError(s.dq.Summary(context.Background(), int(testBaseTs), int(testBaseTs+6), 6, top, "unlimited-tables", "tikv", &items))
-		s.sortSummary(items)
-		s.Require().Len(items, 2)
-		s.True(items[0].IsOther)
-		s.Equal("aa", items[1].SQLDigest)
-		s.Require().Len(items[1].Plans, 2)
-		for _, plan := range items[1].Plans {
-			values := plan.CPUTimeMs
-			if plan.PlanDigest == "11" {
-				s.Equal([]uint64{testBaseTs, testBaseTs + 6}, plan.TimestampSec)
-				s.Equal([]uint64{30, 7}, values, "one point per timestamp after summing tables")
-			} else {
-				s.Equal("22", plan.PlanDigest)
-				s.Equal([]uint64{5}, values)
+	for _, tc := range []struct{ order, metric string }{
+		{query.OrderByCPU, "cpu_time"},
+		{query.OrderByNetwork, "network_in_bytes"},
+		{query.OrderByLogicalIO, "logical_read_bytes"},
+	} {
+		s.Run(tc.order, func() {
+			instance := "unlimited-tables-" + tc.order
+			line := func(sql, plan, table string, offset, value int) string {
+				return fmt.Sprintf("%s{instance=%q,instance_type=\"tikv\",sql_digest=%q,plan_digest=%q,table=%q} %d %d\n", tc.metric, instance, sql, plan, table, value, (testBaseTs+uint64(offset))*1000)
 			}
-		}
+			s.importSummarySamples(line("aa", "11", "t1", 0, 10) + line("aa", "11", "t2", 0, 20) +
+				line("aa", "11", "t1", 6, 3) + line("aa", "11", "t2", 6, 4) +
+				line("aa", "22", "t1", 0, 5) + line("", "", "", 0, 2))
+			for _, top := range []int{0, -1} {
+				var items []query.SummaryItem
+				s.Require().NoError(s.dq.Summary(context.Background(), int(testBaseTs), int(testBaseTs+6), 6, top, instance, "tikv", &items, tc.order))
+				s.sortSummary(items)
+				s.Require().Len(items, 2)
+				s.True(items[0].IsOther)
+				s.Equal("aa", items[1].SQLDigest)
+				s.Require().Len(items[1].Plans, 2)
+				for _, plan := range items[1].Plans {
+					values := plan.CPUTimeMs
+					if tc.order == query.OrderByNetwork {
+						values = plan.NetworkBytes
+					} else if tc.order == query.OrderByLogicalIO {
+						values = plan.LogicalIoBytes
+					}
+					if plan.PlanDigest == "11" {
+						s.Equal([]uint64{testBaseTs, testBaseTs + 6}, plan.TimestampSec)
+						s.Equal([]uint64{30, 7}, values, "one point per timestamp after summing tables")
+					} else {
+						s.Equal("22", plan.PlanDigest)
+						s.Equal([]uint64{5}, values)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -167,7 +183,7 @@ func (s *testTopSQLSuite) TestSummaryLateSamplesKeepInitialSelection() {
 				}
 			}, s.docDB)
 			var items []query.SummaryItem
-			s.Require().NoError(dq.Summary(context.Background(), int(testBaseTs), int(testBaseTs), 6, 1, instance, "tikv", &items))
+			s.Require().NoError(dq.Summary(context.Background(), int(testBaseTs), int(testBaseTs), 6, 1, instance, "tikv", &items, query.OrderByCPU))
 			s.Equal(1, rankings)
 			s.sortSummary(items)
 			if initiallyEmpty {
@@ -216,7 +232,7 @@ func (s *testTopSQLSuite) TestSummaryAuxiliaryAggregation() {
 	s.importSummarySamples(lines.String())
 	for _, top := range []int{1, 0} {
 		var items []query.SummaryItem
-		s.Require().NoError(s.dq.Summary(context.Background(), int(testBaseTs), int(testBaseTs), 6, top, instance, "tikv", &items))
+		s.Require().NoError(s.dq.Summary(context.Background(), int(testBaseTs), int(testBaseTs), 6, top, instance, "tikv", &items, query.OrderByCPU))
 		var selected, other *query.SummaryItem
 		var exec, rows float64
 		for i := range items {
@@ -241,5 +257,32 @@ func (s *testTopSQLSuite) TestSummaryAuxiliaryAggregation() {
 			s.InDelta(120.0/7, other.DurationPerExecMs, 1e-8)
 			s.Equal(uint64(8), other.CPUTimeMs)
 		}
+	}
+}
+
+func (s *testTopSQLSuite) TestGroupedSummaryWithOneSidedSamples() {
+	const instance = "one-sided-io"
+	labels := `instance="one-sided-io",instance_type="tikv"`
+	s.importSummarySamples(fmt.Sprintf(
+		"region_network_in_bytes{%s,region_id=\"42\"} 100 %d\n"+
+			"region_network_out_bytes{%s,region_id=\"0\"} 17 %d\n"+
+			"logical_write_bytes{%s,db=\"mydb\",table=\"t1\"} 30 %d\n",
+		labels, testBaseTs*1000, labels, testBaseTs*1000, labels, testBaseTs*1000))
+
+	for _, tc := range []struct {
+		group, order string
+		want         map[string]uint64
+	}{
+		{query.AggByRegionID, query.OrderByNetwork, map[string]uint64{"42": 100, "other": 17}},
+		{query.AggLevelTable, query.OrderByLogicalIO, map[string]uint64{"t1": 30}},
+		{query.AggLevelDB, query.OrderByLogicalIO, map[string]uint64{"mydb": 30}},
+	} {
+		var items []query.SummaryByItem
+		s.Require().NoError(s.dq.SummaryBy(int(testBaseTs), int(testBaseTs), 6, 1, instance, "tikv", tc.group, &items, tc.order))
+		got := make(map[string]uint64)
+		for _, item := range items {
+			got[item.Text] = item.NetworkBytesSum + item.LogicalIoBytesSum
+		}
+		s.Equal(tc.want, got)
 	}
 }
