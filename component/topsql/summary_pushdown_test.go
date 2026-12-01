@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pingcap/ng-monitoring/component/topsql/query"
@@ -28,6 +29,7 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 	} {
 		s.Run(tc.order+"-"+tc.instanceType, func() {
 			instance := "incremental-" + tc.order + "-" + tc.instanceType
+			var mu sync.Mutex
 			line := func(metric, sql, plan, table string, offset, value int) string {
 				return fmt.Sprintf("%s{instance=%q,instance_type=%q,sql_digest=%q,plan_digest=%q,table=%q} %d %d\n", metric, instance, tc.instanceType, sql, plan, table, value, (testBaseTs+uint64(offset))*1000)
 			}
@@ -53,10 +55,12 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 				}
 				timeseries.SelectHandler(w, r)
 				if main {
+					trace := w.(*utils.ResponseWriter).Body.String()
+					mu.Lock()
 					mainQueries++
 					mainExpressions = append(mainExpressions, expr)
-					trace := w.(*utils.ResponseWriter).Body.String()
 					s.GreaterOrEqual(strings.Count(trace, "with incremental aggregation sum()"), 2, "both metric scans must aggregate incrementally: %s", trace)
+					mu.Unlock()
 				}
 			}, s.docDB)
 			var items []query.SummaryItem
@@ -110,11 +114,23 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 }
 
 func (s *testTopSQLSuite) importSummarySamples(lines string) {
+	s.Require().NoError(writeSummarySamples(lines))
+}
+
+func writeSummarySamples(lines string) error {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/import/prometheus", strings.NewReader(lines))
 	w := httptest.NewRecorder()
 	timeseries.InsertHandler(w, req)
+<<<<<<< HEAD
 	s.Require().Equal(http.StatusNoContent, w.Code, w.Body.String())
 	vmstorage.DebugFlush()
+=======
+	if w.Code != http.StatusNoContent {
+		return fmt.Errorf("sample import returned HTTP %d: %s", w.Code, w.Body.String())
+	}
+	vmstorage.Storage.DebugFlush()
+	return nil
+>>>>>>> 3675ba5 (topsql: parallelize Summary phase-2 TSDB queries with bounded concurrency (#401))
 }
 
 func (s *testTopSQLSuite) TestSummaryUnlimitedTableAggregation() {
