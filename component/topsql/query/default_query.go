@@ -5,14 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"math"
 	"net/http"
 	"net/url"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/ng-monitoring/component/topsql/codec/plan"
@@ -47,12 +51,14 @@ const (
 )
 
 type DefaultQuery struct {
+	summarySlots    chan struct{}
 	vmselectHandler http.HandlerFunc
 	docDB           docdb.DocDB
 }
 
 func NewDefaultQuery(vmselectHandler http.HandlerFunc, docDB docdb.DocDB) *DefaultQuery {
 	return &DefaultQuery{
+		summarySlots:    sharedSummarySlots(),
 		vmselectHandler: vmselectHandler,
 		docDB:           docDB,
 	}
@@ -132,7 +138,142 @@ func (dq *DefaultQuery) SummaryBy(startSecs, endSecs, windowSecs, top int, insta
 	return nil
 }
 
+<<<<<<< HEAD
 func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowSecs, top int, instance, instanceType string, fill *[]SummaryItem) error {
+=======
+const maxSummaryQueryConcurrency = 6
+
+var summaryAuxMetrics = [...]string{
+	store.MetricNameSQLDurationSum,
+	store.MetricNameSQLDurationCount,
+	store.MetricNameSQLExecCount,
+	store.MetricNameReadRow,
+	store.MetricNameReadIndex,
+}
+
+func summaryQueryConcurrency() int {
+	return min(maxSummaryQueryConcurrency, max(1, runtime.GOMAXPROCS(0)))
+}
+
+// NGM constructs its query readers after vmselect.Init has sized the VM queue.
+var sharedSummarySlots = sync.OnceValue(func() chan struct{} {
+	return newSummarySlots(flag.CommandLine)
+})
+
+func newSummarySlots(flags *flag.FlagSet) chan struct{} {
+	limit := 1
+	if f := flags.Lookup("search.maxConcurrentRequests"); f != nil {
+		if n, err := strconv.Atoi(f.Value.String()); err == nil {
+			limit = max(1, min(6, n/2))
+		}
+	}
+	return make(chan struct{}, limit)
+}
+
+func runSummaryTask(ctx context.Context, task func(context.Context) error) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			log.Error("Top SQL query worker panicked", zap.Any("panic", v), zap.Stack("stack"))
+			err = errors.New("Top SQL query worker panicked")
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return task(ctx)
+}
+
+func summaryVMContention(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "total available memory for concurrent requests:") ||
+		strings.Contains(msg, "since -search.maxConcurrentRequests=")
+}
+
+// A failed VM admission can be retried after concurrent reads drain. Tasks
+// publish independent results and must tolerate a second attempt.
+func runBoundedTasks(ctx context.Context, summarySlots chan struct{}, limit int, tasks []func(context.Context) error) error {
+	if len(tasks) == 0 {
+		return ctx.Err()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case summarySlots <- struct{}{}:
+		defer func() { <-summarySlots }()
+	}
+	workers := 1
+reserve:
+	for workers < min(limit, len(tasks)) {
+		select {
+		case summarySlots <- struct{}{}:
+			workers++
+		default:
+			break reserve
+		}
+	}
+	if workers == 1 {
+		for _, task := range tasks {
+			if err := runSummaryTask(ctx, task); err != nil {
+				if !summaryVMContention(err) {
+					return err
+				}
+				if err := runSummaryTask(ctx, task); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
+	}
+	taskCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var nextIdx atomic.Int64
+	var firstErr error
+	var errOnce sync.Once
+	completed := make([]bool, len(tasks))
+	worker := func() {
+		for taskCtx.Err() == nil {
+			idx := int(nextIdx.Add(1) - 1)
+			if idx >= len(tasks) {
+				return
+			}
+			if err := runSummaryTask(taskCtx, tasks[idx]); err != nil {
+				if !summaryVMContention(err) {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+				}
+				return
+			}
+			completed[idx] = true
+		}
+	}
+	var wg sync.WaitGroup
+	for i := 1; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-summarySlots }()
+			worker()
+		}()
+	}
+	worker()
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	for i, done := range completed {
+		if !done {
+			if err := runSummaryTask(ctx, tasks[i]); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowSecs, top int, instance, instanceType string, fill *[]SummaryItem, orderBy string) error {
+>>>>>>> 3675ba5 (topsql: parallelize Summary phase-2 TSDB queries with bounded concurrency (#401))
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -149,13 +290,23 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 	sqlGroups := sqlGroupSliceP.Get()
 	defer sqlGroupSliceP.Put(sqlGroups)
 
+	var auxMaps [len(summaryAuxMetrics)]map[RecordKey]float64
+	for i := range auxMaps {
+		auxMaps[i] = sumMapP.Get()
+		defer sumMapP.Put(auxMaps[i])
+	}
+	fetchPrimary := func(query string, result *recordsMetricResp) error {
+		return runBoundedTasks(ctx, dq.summarySlots, 1, []func(context.Context) error{func(ctx context.Context) error {
+			return dq.fetchQueryRange(ctx, query, alignStartSecs, endSecs, windowSecs, result)
+		}})
+	}
 	var topDigests []string
 	if top <= 0 {
 		// Every digest is returned, but tables must still be summed into one
 		// SQL/plan series so a curve never contains duplicate timestamps.
 		queryStr := buildCPUSummaryQuery(windowSecs, summarySelector(instance, instanceType, ""), "sql_digest, plan_digest")
 		var recordsResponse recordsMetricResp
-		if err := dq.fetchQueryRange(ctx, queryStr, alignStartSecs, endSecs, windowSecs, &recordsResponse); err != nil {
+		if err := fetchPrimary(queryStr, &recordsResponse); err != nil {
 			return err
 		}
 		if len(recordsResponse.Data.Results) == 0 {
@@ -171,12 +322,44 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 		if err != nil {
 			return err
 		}
+<<<<<<< HEAD
 		results, err := dq.fetchTopSummarySeries(ctx, alignStartSecs, endSecs, windowSecs, instance, instanceType, topDigests)
 		if err != nil {
 			return err
 		}
 		if len(results) == 0 {
 			return nil
+=======
+		var results []recordsMetricRespDataResult
+		if len(topDigests) == 0 {
+			// When ranking selects nothing, probe the aggregated primary range first
+			// so empty windows return without running auxiliary queries.
+			queryStr, err := buildTotalSummaryQuery(orderBy, windowSecs, instance, instanceType)
+			if err != nil {
+				return err
+			}
+			var resp recordsMetricResp
+			if err := fetchPrimary(queryStr, &resp); err != nil {
+				return err
+			}
+			if len(resp.Data.Results) == 0 {
+				return nil
+			}
+			results = resp.Data.Results
+		} else {
+			var mainFetch topSummaryFetch
+			mainTasks, err := dq.buildTopSummaryTasks(ctx, orderBy, alignStartSecs, endSecs, windowSecs, instance, instanceType, topDigests, &mainFetch)
+			if err != nil {
+				return err
+			}
+			if err := runBoundedTasks(ctx, dq.summarySlots, summaryQueryConcurrency(), mainTasks); err != nil {
+				return err
+			}
+			results = mainFetch.results()
+			if len(results) == 0 {
+				return nil
+			}
+>>>>>>> 3675ba5 (topsql: parallelize Summary phase-2 TSDB queries with bounded concurrency (#401))
 		}
 		// The "others" series has no sql_digest label, so it comes back as the others group.
 		others := groupBySQLDigest(results, sqlGroups)
@@ -185,7 +368,23 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 		}
 	}
 
+<<<<<<< HEAD
 	if err := dq.fillText(ctx, store.MetricNameCPUTime, sqlGroups, func(item RecordItem) {
+=======
+	// An empty primary result must stay empty even if an auxiliary read fails.
+	tasks := make([]func(context.Context) error, 0, len(summaryAuxMetrics))
+	for i, metric := range summaryAuxMetrics {
+		tasks = append(tasks, func(ctx context.Context) error {
+			clear(auxMaps[i]) // a previous attempt may have read some batches
+			return dq.fetchSumFromTSDB(ctx, metric, startSecs, endSecs, instance, instanceType, topDigests, top > 0, auxMaps[i])
+		})
+	}
+	if err := runBoundedTasks(ctx, dq.summarySlots, summaryQueryConcurrency(), tasks); err != nil {
+		return err
+	}
+
+	if err := dq.fillText(ctx, fillName, sqlGroups, func(item RecordItem) {
+>>>>>>> 3675ba5 (topsql: parallelize Summary phase-2 TSDB queries with bounded concurrency (#401))
 		sumItem := SummaryItem{
 			SQLDigest: item.SQLDigest,
 			SQLText:   item.SQLText,
@@ -210,7 +409,7 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 		return err
 	}
 
-	return dq.fillSummaryExtraFields(ctx, startSecs, endSecs, instance, instanceType, topDigests, top > 0, fill)
+	return applySummaryExtraFields(ctx, startSecs, endSecs, auxMaps, fill)
 }
 
 func (dq *DefaultQuery) Instances(startSecs, endSecs int, fill *[]InstanceItem) error {
@@ -484,8 +683,16 @@ func (dq *DefaultQuery) fetchSumFromTSDB(ctx context.Context, name string, start
 
 	// Split the selected digests so every assembled query stays within maxTSDBQueryBytes;
 	// budget applies to the complete expression, including every matcher occurrence.
+<<<<<<< HEAD
 	batches, err := splitTopSQLDigests(topDigests, func(matcher string) string {
 		return sumExpr(matcher)
+=======
+	batches, err := splitTopSQLDigests(topDigests, func(matcher string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return sumExpr(matcher), nil
+>>>>>>> 3675ba5 (topsql: parallelize Summary phase-2 TSDB queries with bounded concurrency (#401))
 	})
 	if err != nil {
 		return err
@@ -888,6 +1095,7 @@ func splitTopSQLDigests(digests []string, buildQuery func(matcher string) string
 	return batches, nil
 }
 
+<<<<<<< HEAD
 // fetchTopSummarySeries fetches the timeline series of the selected digests plus one
 // label-less "others" series. Selected digests are split into batches so every assembled
 // query stays within maxTSDBQueryBytes. The others series excludes all selected digests
@@ -896,18 +1104,92 @@ func splitTopSQLDigests(digests []string, buildQuery func(matcher string) string
 func (dq *DefaultQuery) fetchTopSummarySeries(ctx context.Context, alignStartSecs, endSecs, windowSecs int, instance, instanceType string, topDigests []string) ([]recordsMetricRespDataResult, error) {
 	batches, err := splitTopSQLDigests(topDigests, func(matcher string) string {
 		return buildCPUSummaryQuery(windowSecs, summarySelector(instance, instanceType, matcher), "sql_digest, plan_digest")
+=======
+// buildTopSummaryBatchQuery returns a range query aggregating one batch of selected digests
+// per (sql digest, plan digest). matcher must start with ", ".
+func buildTopSummaryBatchQuery(orderBy string, windowSecs int, instance, instanceType, matcher string) (string, error) {
+	return buildTypedSummaryQuery(orderBy, windowSecs, instance, instanceType, matcher, "sql_digest, plan_digest")
+}
+
+// buildTotalSummaryQuery returns a label-less range query summing the orderBy metric over
+// every series of the instance, selected digests or not.
+func buildTotalSummaryQuery(orderBy string, windowSecs int, instance, instanceType string) (string, error) {
+	return buildTypedSummaryQuery(orderBy, windowSecs, instance, instanceType, "", "")
+}
+
+// buildTopOthersQuery returns the label-less query aggregating every digest not in
+// topDigests, including records without a digest.
+func buildTopOthersQuery(orderBy string, windowSecs int, instance, instanceType string, topDigests []string) (string, error) {
+	if len(topDigests) == 0 {
+		return buildTotalSummaryQuery(orderBy, windowSecs, instance, instanceType)
+	}
+	return buildTypedSummaryQuery(orderBy, windowSecs, instance, instanceType, ", sql_digest!~"+sqlDigestRegexp(topDigests), "")
+}
+
+type topSummaryFetch struct {
+	topResults   []recordsMetricRespDataResult
+	otherResults []recordsMetricRespDataResult
+}
+
+func (f *topSummaryFetch) results() []recordsMetricRespDataResult {
+	if len(f.otherResults) == 0 {
+		return f.topResults
+	}
+	if len(f.topResults) == 0 {
+		return f.otherResults
+	}
+	combined := make([]recordsMetricRespDataResult, 0, len(f.topResults)+len(f.otherResults))
+	combined = append(combined, f.topResults...)
+	return append(combined, f.otherResults...)
+}
+
+// buildTopSummaryTasks prepares tasks for fetching the timeline series of selected digests
+// plus one label-less "others" series. Selected digests are split into batches so every
+// assembled query stays within maxTSDBQueryBytes. When the negative others query fits the
+// budget, selected batches and others run independently; otherwise they execute sequentially
+// so append-only writes keep total >= selected.
+func (dq *DefaultQuery) buildTopSummaryTasks(ctx context.Context, orderBy string, alignStartSecs, endSecs, windowSecs int, instance, instanceType string, topDigests []string, out *topSummaryFetch) ([]func(context.Context) error, error) {
+	batches, err := splitTopSQLDigests(topDigests, func(matcher string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return buildTopSummaryBatchQuery(orderBy, windowSecs, instance, instanceType, matcher)
+>>>>>>> 3675ba5 (topsql: parallelize Summary phase-2 TSDB queries with bounded concurrency (#401))
 	})
 	if err != nil {
 		return nil, err
 	}
+<<<<<<< HEAD
 	var topResults []recordsMetricRespDataResult
 	for _, batch := range batches {
 		queryStr := buildCPUSummaryQuery(windowSecs, summarySelector(instance, instanceType, ", sql_digest=~"+sqlDigestRegexp(batch)), "sql_digest, plan_digest")
 		var resp recordsMetricResp
 		if err := dq.fetchQueryRange(ctx, queryStr, alignStartSecs, endSecs, windowSecs, &resp); err != nil {
 			return nil, err
+=======
+	batchQueries := make([]string, len(batches))
+	for i, batch := range batches {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		topResults = append(topResults, resp.Data.Results...)
+		batchQueries[i], err = buildTopSummaryBatchQuery(orderBy, windowSecs, instance, instanceType, ", sql_digest=~"+sqlDigestRegexp(batch))
+		if err != nil {
+			return nil, err
+		}
+	}
+	// A task may retry after VM contention. Advance only after a successful
+	// fetch, including an empty response, so completed batches are read once.
+	fetchSelected := func(ctx context.Context) error {
+		for len(batchQueries) > 0 {
+			var resp recordsMetricResp
+			if err := dq.fetchQueryRange(ctx, batchQueries[0], alignStartSecs, endSecs, windowSecs, &resp); err != nil {
+				return err
+			}
+			out.topResults = append(out.topResults, resp.Data.Results...)
+			batchQueries = batchQueries[1:]
+>>>>>>> 3675ba5 (topsql: parallelize Summary phase-2 TSDB queries with bounded concurrency (#401))
+		}
+		return nil
 	}
 
 	otherMatcher := ""
@@ -916,13 +1198,20 @@ func (dq *DefaultQuery) fetchTopSummarySeries(ctx context.Context, alignStartSec
 	}
 	othersQuery := buildCPUSummaryQuery(windowSecs, summarySelector(instance, instanceType, otherMatcher), "")
 	if len(othersQuery) <= maxTSDBQueryBytes {
-		var resp recordsMetricResp
-		if err := dq.fetchQueryRange(ctx, othersQuery, alignStartSecs, endSecs, windowSecs, &resp); err != nil {
-			return nil, err
-		}
-		return append(topResults, resp.Data.Results...), nil
+		return []func(context.Context) error{
+			fetchSelected,
+			func(ctx context.Context) error {
+				var resp recordsMetricResp
+				if err := dq.fetchQueryRange(ctx, othersQuery, alignStartSecs, endSecs, windowSecs, &resp); err != nil {
+					return err
+				}
+				out.otherResults = resp.Data.Results
+				return nil
+			},
+		}, nil
 	}
 
+<<<<<<< HEAD
 	totalQuery := buildCPUSummaryQuery(windowSecs, summarySelector(instance, instanceType, ""), "")
 	var resp recordsMetricResp
 	if err := dq.fetchQueryRange(ctx, totalQuery, alignStartSecs, endSecs, windowSecs, &resp); err != nil {
@@ -937,6 +1226,32 @@ func (dq *DefaultQuery) fetchTopSummarySeries(ctx context.Context, alignStartSec
 	}
 	others := recordsMetricRespDataResult{Values: values}
 	return append(topResults, others), nil
+=======
+	totalQuery, err := buildTotalSummaryQuery(orderBy, windowSecs, instance, instanceType)
+	if err != nil {
+		return nil, err
+	}
+	// When Other falls back to total minus selected, selected batches must finish
+	// before fetching total so append-only writes preserve total >= selected.
+	return []func(context.Context) error{func(ctx context.Context) error {
+		if err := fetchSelected(ctx); err != nil {
+			return err
+		}
+		var resp recordsMetricResp
+		if err := dq.fetchQueryRange(ctx, totalQuery, alignStartSecs, endSecs, windowSecs, &resp); err != nil {
+			return err
+		}
+		if len(resp.Data.Results) == 0 {
+			return nil
+		}
+		values, err := subtractTopFromTotal(resp.Data.Results[0], out.topResults)
+		if err != nil {
+			return err
+		}
+		out.otherResults = []recordsMetricRespDataResult{{Values: values}}
+		return nil
+	}}, nil
+>>>>>>> 3675ba5 (topsql: parallelize Summary phase-2 TSDB queries with bounded concurrency (#401))
 }
 
 // subtractTopFromTotal computes, per timestamp, the unfiltered total minus the sum of the
@@ -1001,39 +1316,97 @@ func subtractSelectedTotal(total, selected float64) (float64, error) {
 	return other, nil
 }
 
+<<<<<<< HEAD
 func (dq *DefaultQuery) fillSummaryExtraFields(ctx context.Context, startSecs, endSecs int, instance, instanceType string, topDigests []string, topLimited bool, fill *[]SummaryItem) error {
+=======
+func buildOrderBySummaryByQuery(orderBy string, windowSecs int, instance, instanceType, aggBy string) (string, error) {
+	if aggBy == AggByRegionID {
+		switch NormalizeOrderBy(orderBy) {
+		case "", OrderByCPU:
+			return fmt.Sprintf(
+				"sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)",
+				store.MetricNameRegionCPUTime, instance, instanceType, windowSecs, aggBy,
+			), nil
+		case OrderByNetwork:
+			return fmt.Sprintf(
+				"sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d]) + sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)",
+				store.MetricNameRegionNetworkInBytes, instance, instanceType, windowSecs,
+				store.MetricNameRegionNetworkOutBytes, instance, instanceType, windowSecs,
+				aggBy,
+			), nil
+		case OrderByLogicalIO:
+			return fmt.Sprintf(
+				"sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d]) + sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)",
+				store.MetricNameRegionLogicalReadBytes, instance, instanceType, windowSecs,
+				store.MetricNameRegionLogicalWriteBytes, instance, instanceType, windowSecs,
+				aggBy,
+			), nil
+		case OrderByLogicalRead:
+			return fmt.Sprintf("sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)", store.MetricNameRegionLogicalReadBytes, instance, instanceType, windowSecs, aggBy), nil
+		case OrderByLogicalWrite:
+			return fmt.Sprintf("sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)", store.MetricNameRegionLogicalWriteBytes, instance, instanceType, windowSecs, aggBy), nil
+		case OrderByBlockRead:
+			return fmt.Sprintf("sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)", store.MetricNameRegionRocksdbBlockReadCount, instance, instanceType, windowSecs, aggBy), nil
+		default:
+			return "", fmt.Errorf("unknown orderBy: %s", orderBy)
+		}
+	}
+	switch NormalizeOrderBy(orderBy) {
+	case "", OrderByCPU:
+		return fmt.Sprintf(
+			"sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)",
+			store.MetricNameCPUTime, instance, instanceType, windowSecs, aggBy,
+		), nil
+	case OrderByNetwork:
+		in, out := store.MetricNameNetworkInBytes, store.MetricNameNetworkOutBytes
+		if instanceType == "tidb" {
+			in, out = store.MetricNameSQLNetworkIn, store.MetricNameSQLNetworkOut
+		}
+		return fmt.Sprintf(
+			"sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d]) + sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)",
+			in, instance, instanceType, windowSecs,
+			out, instance, instanceType, windowSecs,
+			aggBy,
+		), nil
+	case OrderByLogicalIO:
+		return fmt.Sprintf(
+			"sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d]) + sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)",
+			store.MetricNameLogicalReadBytes, instance, instanceType, windowSecs,
+			store.MetricNameLogicalWriteBytes, instance, instanceType, windowSecs,
+			aggBy,
+		), nil
+	case OrderByLogicalRead:
+		return fmt.Sprintf("sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)", store.MetricNameLogicalReadBytes, instance, instanceType, windowSecs, aggBy), nil
+	case OrderByLogicalWrite:
+		return fmt.Sprintf("sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)", store.MetricNameLogicalWriteBytes, instance, instanceType, windowSecs, aggBy), nil
+	case OrderByBlockRead:
+		return fmt.Sprintf("sum(sum_over_time(%s{instance=\"%s\", instance_type=\"%s\"}[%d])) by (%s)", store.MetricNameRocksdbBlockReadCount, instance, instanceType, windowSecs, aggBy), nil
+	default:
+		return "", fmt.Errorf("unknown orderBy: %s", orderBy)
+	}
+}
+
+func buildOrderBySummaryByTopQuery(orderBy string, windowSecs int, instance, instanceType, aggBy string, top int) (string, error) {
+	if top <= 0 {
+		return buildOrderBySummaryByQuery(orderBy, windowSecs, instance, instanceType, aggBy)
+	}
+	base, err := buildOrderBySummaryByQuery(orderBy, windowSecs, instance, instanceType, aggBy)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("topk_avg(%d, %s, \"%s=other\")", top, base, aggBy), nil
+}
+
+func applySummaryExtraFields(ctx context.Context, startSecs, endSecs int, auxMaps [len(summaryAuxMetrics)]map[RecordKey]float64, fill *[]SummaryItem) error {
+>>>>>>> 3675ba5 (topsql: parallelize Summary phase-2 TSDB queries with bounded concurrency (#401))
 	// rangeSecs never to be 0 because startSecs <= endSecs
 	rangeSecs := float64(endSecs - startSecs + 1)
 
-	sumDurationMap := sumMapP.Get()
-	defer sumMapP.Put(sumDurationMap)
-	if err := dq.fetchSumFromTSDB(ctx, store.MetricNameSQLDurationSum, startSecs, endSecs, instance, instanceType, topDigests, topLimited, sumDurationMap); err != nil {
-		return err
-	}
-
-	sumDurationCountMap := sumMapP.Get()
-	defer sumMapP.Put(sumDurationCountMap)
-	if err := dq.fetchSumFromTSDB(ctx, store.MetricNameSQLDurationCount, startSecs, endSecs, instance, instanceType, topDigests, topLimited, sumDurationCountMap); err != nil {
-		return err
-	}
-
-	sumExecMap := sumMapP.Get()
-	defer sumMapP.Put(sumExecMap)
-	if err := dq.fetchSumFromTSDB(ctx, store.MetricNameSQLExecCount, startSecs, endSecs, instance, instanceType, topDigests, topLimited, sumExecMap); err != nil {
-		return err
-	}
-
-	sumReadRowMap := sumMapP.Get()
-	defer sumMapP.Put(sumReadRowMap)
-	if err := dq.fetchSumFromTSDB(ctx, store.MetricNameReadRow, startSecs, endSecs, instance, instanceType, topDigests, topLimited, sumReadRowMap); err != nil {
-		return err
-	}
-
-	sumReadIndexMap := sumMapP.Get()
-	defer sumMapP.Put(sumReadIndexMap)
-	if err := dq.fetchSumFromTSDB(ctx, store.MetricNameReadIndex, startSecs, endSecs, instance, instanceType, topDigests, topLimited, sumReadIndexMap); err != nil {
-		return err
-	}
+	sumDurationMap := auxMaps[0]
+	sumDurationCountMap := auxMaps[1]
+	sumExecMap := auxMaps[2]
+	sumReadRowMap := auxMaps[3]
+	sumReadIndexMap := auxMaps[4]
 
 	var othersItem *SummaryItem
 	for i, item := range *fill {
@@ -1042,8 +1415,13 @@ func (dq *DefaultQuery) fillSummaryExtraFields(ctx context.Context, startSecs, e
 		}
 		if item.IsOther {
 			// don't know how it can happen, but we'd better be pessimists
+<<<<<<< HEAD
 			if len(item.Plans) == 0 {
 				(*fill)[i].Plans = append(item.Plans, SummaryPlanItem{})
+=======
+			if len((*fill)[i].Plans) == 0 {
+				(*fill)[i].Plans = append((*fill)[i].Plans, SummaryPlanItem{})
+>>>>>>> 3675ba5 (topsql: parallelize Summary phase-2 TSDB queries with bounded concurrency (#401))
 			}
 
 			othersItem = &(*fill)[i]
