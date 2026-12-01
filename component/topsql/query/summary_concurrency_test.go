@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"errors"
+	"flag"
 	"net/http"
 	"runtime"
 	"strings"
@@ -30,7 +31,7 @@ func (summaryTestMetaDB) QueryPlanMeta(context.Context, string) (string, string,
 
 // Only data queries participate in the simulated phase-two work.
 func newSummaryQueryFixture(handler http.HandlerFunc, db docdb.DocDB) *DefaultQuery {
-	return NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+	dq := NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/query", "/api/v1/query_range":
 			handler(w, r)
@@ -38,6 +39,8 @@ func newSummaryQueryFixture(handler http.HandlerFunc, db docdb.DocDB) *DefaultQu
 			http.NotFound(w, r)
 		}
 	}, db)
+	dq.summarySlots = make(chan struct{}, 2)
+	return dq
 }
 
 func TestSummaryParallelPhase2AndCancelOnError(t *testing.T) {
@@ -235,7 +238,7 @@ func TestPhase2ContentionRetriesOnlyIncompleteReads(t *testing.T) {
 			},
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := runBoundedTasks(ctx, 2, tasks)
+		err := runBoundedTasks(ctx, make(chan struct{}, 2), 2, tasks)
 		cancel()
 		require.NoError(t, err)
 		require.Equal(t, 1, successful)
@@ -258,11 +261,12 @@ func TestPhase2PanicCancelsSibling(t *testing.T) {
 			panic("fixture panic")
 		},
 	}
-	require.ErrorContains(t, runBoundedTasks(ctx, 2, tasks), "worker panicked")
+	require.ErrorContains(t, runBoundedTasks(ctx, make(chan struct{}, 2), 2, tasks), "worker panicked")
 	require.NoError(t, ctx.Err())
 }
 
 func TestPhase2AdmissionHonorsCancellation(t *testing.T) {
+	summarySlots := make(chan struct{}, 2)
 	// Occupy every slot just as other in-flight Summary requests would.
 	for i := 0; i < cap(summarySlots); i++ {
 		summarySlots <- struct{}{}
@@ -270,7 +274,7 @@ func TestPhase2AdmissionHonorsCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	err := runBoundedTasks(ctx, 1, []func(context.Context) error{
+	err := runBoundedTasks(ctx, summarySlots, 1, []func(context.Context) error{
 		func(context.Context) error {
 			t.Fatal("a queued query executed without a slot")
 			return nil
@@ -280,13 +284,14 @@ func TestPhase2AdmissionHonorsCancellation(t *testing.T) {
 }
 
 func TestSummarySingleWorkerContention(t *testing.T) {
+	summarySlots := make(chan struct{}, 2)
 	for i := 0; i < cap(summarySlots)-1; i++ {
 		summarySlots <- struct{}{}
 		defer func() { <-summarySlots }()
 	}
 	for _, persistent := range []bool{false, true} {
 		completed, attempts := 0, 0
-		err := runBoundedTasks(context.Background(), 2, []func(context.Context) error{
+		err := runBoundedTasks(context.Background(), summarySlots, 2, []func(context.Context) error{
 			func(context.Context) error { completed++; return nil },
 			func(context.Context) error {
 				attempts++
@@ -307,6 +312,7 @@ func TestSummarySingleWorkerContention(t *testing.T) {
 }
 
 func TestSummaryPrimaryRespectsOccupiedSlots(t *testing.T) {
+	summarySlots := make(chan struct{}, 2)
 	for i := 0; i < cap(summarySlots); i++ {
 		summarySlots <- struct{}{}
 		defer func() { <-summarySlots }()
@@ -319,6 +325,7 @@ func TestSummaryPrimaryRespectsOccupiedSlots(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`{"status":"success","data":{"result":[]}}`))
 		}, nil)
+		dq.summarySlots = summarySlots
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 		var items []SummaryItem
 		err := dq.Summary(ctx, 100, 100, 6, top, "instance", "tikv", &items, OrderByCPU)
@@ -360,7 +367,7 @@ func TestOversizedOtherRetryKeepsSelectedBatches(t *testing.T) {
 			tasks, err := dq.buildTopSummaryTasks(context.Background(), OrderByCPU, 100, 100, 6, "instance", "tikv", digests, &out)
 			require.NoError(t, err)
 			require.Len(t, tasks, 1)
-			require.NoError(t, runBoundedTasks(context.Background(), 2, tasks))
+			require.NoError(t, runBoundedTasks(context.Background(), make(chan struct{}, 2), 2, tasks))
 			require.Greater(t, len(seen), 1)
 			require.Len(t, out.topResults, len(seen))
 			require.Len(t, out.otherResults, 1)
@@ -373,4 +380,17 @@ func TestOversizedOtherRetryKeepsSelectedBatches(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSharedSummaryBudget(t *testing.T) {
+	fs := flag.NewFlagSet("vm", flag.ContinueOnError)
+	require.Equal(t, 1, cap(newSummarySlots(fs)))
+	vmLimit := fs.Int("search.maxConcurrentRequests", 16, "")
+	for _, tc := range []struct{ vm, slots int }{{1, 1}, {2, 1}, {4, 2}, {7, 3}, {12, 6}, {16, 6}, {32, 6}} {
+		*vmLimit = tc.vm
+		require.Equal(t, tc.slots, cap(newSummarySlots(fs)))
+	}
+	a, b := NewDefaultQuery(nil, nil), NewDefaultQuery(nil, nil)
+	require.Equal(t, a.summarySlots, b.summarySlots)
+	require.Equal(t, cap(newSummarySlots(flag.CommandLine)), cap(a.summarySlots))
 }

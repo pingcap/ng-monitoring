@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -58,12 +59,14 @@ const (
 )
 
 type DefaultQuery struct {
+	summarySlots    chan struct{}
 	vmselectHandler http.HandlerFunc
 	docDB           docdb.DocDB
 }
 
 func NewDefaultQuery(vmselectHandler http.HandlerFunc, docDB docdb.DocDB) *DefaultQuery {
 	return &DefaultQuery{
+		summarySlots:    sharedSummarySlots(),
 		vmselectHandler: vmselectHandler,
 		docDB:           docDB,
 	}
@@ -203,8 +206,20 @@ func summaryQueryConcurrency() int {
 	return min(maxSummaryQueryConcurrency, max(1, runtime.GOMAXPROCS(0)))
 }
 
-// All Summary requests share the same Phase 2 VM concurrency budget.
-var summarySlots = make(chan struct{}, maxSummaryQueryConcurrency)
+// NGM constructs its query readers after vmselect.Init has sized the VM queue.
+var sharedSummarySlots = sync.OnceValue(func() chan struct{} {
+	return newSummarySlots(flag.CommandLine)
+})
+
+func newSummarySlots(flags *flag.FlagSet) chan struct{} {
+	limit := 1
+	if f := flags.Lookup("search.maxConcurrentRequests"); f != nil {
+		if n, err := strconv.Atoi(f.Value.String()); err == nil {
+			limit = max(1, min(6, n/2))
+		}
+	}
+	return make(chan struct{}, limit)
+}
 
 func runSummaryTask(ctx context.Context, task func(context.Context) error) (err error) {
 	defer func() {
@@ -227,7 +242,7 @@ func summaryVMContention(err error) bool {
 
 // A failed VM admission can be retried after concurrent reads drain. Tasks
 // publish independent results and must tolerate a second attempt.
-func runBoundedTasks(ctx context.Context, limit int, tasks []func(context.Context) error) error {
+func runBoundedTasks(ctx context.Context, summarySlots chan struct{}, limit int, tasks []func(context.Context) error) error {
 	if len(tasks) == 0 {
 		return ctx.Err()
 	}
@@ -349,7 +364,7 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 		defer sumMapP.Put(auxMaps[i])
 	}
 	fetchPrimary := func(query string, result *recordsMetricResp) error {
-		return runBoundedTasks(ctx, 1, []func(context.Context) error{func(ctx context.Context) error {
+		return runBoundedTasks(ctx, dq.summarySlots, 1, []func(context.Context) error{func(ctx context.Context) error {
 			return dq.fetchQueryRange(ctx, query, alignStartSecs, endSecs, windowSecs, result)
 		}})
 	}
@@ -400,7 +415,7 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 			if err != nil {
 				return err
 			}
-			if err := runBoundedTasks(ctx, summaryQueryConcurrency(), mainTasks); err != nil {
+			if err := runBoundedTasks(ctx, dq.summarySlots, summaryQueryConcurrency(), mainTasks); err != nil {
 				return err
 			}
 			results = mainFetch.results()
@@ -423,7 +438,7 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 			return dq.fetchSumFromTSDB(ctx, metric, startSecs, endSecs, instance, instanceType, topDigests, top > 0, auxMaps[i])
 		})
 	}
-	if err := runBoundedTasks(ctx, summaryQueryConcurrency(), tasks); err != nil {
+	if err := runBoundedTasks(ctx, dq.summarySlots, summaryQueryConcurrency(), tasks); err != nil {
 		return err
 	}
 
