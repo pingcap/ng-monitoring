@@ -3,8 +3,14 @@ module github.com/pingcap/ng-monitoring
 go 1.27.3
 
 require (
+<<<<<<< HEAD
 	github.com/BurntSushi/toml v1.5.0
 	github.com/VictoriaMetrics/VictoriaMetrics v1.122.25
+=======
+	github.com/BurntSushi/toml v1.6.0
+	github.com/VictoriaMetrics/VictoriaMetrics v1.110.5
+	github.com/VictoriaMetrics/metricsql v0.84.3
+>>>>>>> dfbecf1 (topsql: reduce By Query index scans while preserving instance type isolation (#399))
 	github.com/dgraph-io/badger/v3 v3.2103.1
 	github.com/genjidb/genji v0.13.0
 	github.com/genjidb/genji/engine/badgerengine v0.13.0
@@ -43,10 +49,16 @@ require (
 	cloud.google.com/go/compute/metadata v0.9.0 // indirect
 	github.com/HdrHistogram/hdrhistogram-go v1.2.0 // indirect
 	github.com/ReneKroon/ttlcache/v2 v2.3.0 // indirect
+<<<<<<< HEAD
 	github.com/VictoriaMetrics/easyproto v1.2.0 // indirect
 	github.com/VictoriaMetrics/fastcache v1.13.3 // indirect
 	github.com/VictoriaMetrics/metrics v1.44.0 // indirect
 	github.com/VictoriaMetrics/metricsql v0.87.1 // indirect
+=======
+	github.com/VictoriaMetrics/easyproto v0.1.4 // indirect
+	github.com/VictoriaMetrics/fastcache v1.12.2 // indirect
+	github.com/VictoriaMetrics/metrics v1.35.2 // indirect
+>>>>>>> dfbecf1 (topsql: reduce By Query index scans while preserving instance type isolation (#399))
 	github.com/VividCortex/ewma v1.2.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/buger/jsonparser v1.1.2 // indirect
