@@ -274,15 +274,17 @@ reserve:
 			break reserve
 		}
 	}
+	runSerial := func(task func(context.Context) error, firstAttempt bool) error {
+		err := runSummaryTask(ctx, task)
+		if firstAttempt && err != nil && summaryVMContention(err) {
+			return runSummaryTask(ctx, task)
+		}
+		return err
+	}
 	if workers == 1 {
 		for _, task := range tasks {
-			if err := runSummaryTask(ctx, task); err != nil {
-				if !summaryVMContention(err) {
-					return err
-				}
-				if err := runSummaryTask(ctx, task); err != nil {
-					return err
-				}
+			if err := runSerial(task, true); err != nil {
+				return err
 			}
 		}
 		return ctx.Err()
@@ -325,9 +327,12 @@ reserve:
 	if firstErr != nil {
 		return firstErr
 	}
+	// Workers claim indices in order. After they drain, an unfinished task
+	// below this boundary already used its first attempt.
+	claimed := int(nextIdx.Load())
 	for i, done := range completed {
 		if !done {
-			if err := runSummaryTask(ctx, tasks[i]); err != nil {
+			if err := runSerial(tasks[i], i >= claimed); err != nil {
 				return err
 			}
 		}
@@ -573,6 +578,8 @@ func (dq *DefaultQuery) hasSingleSummaryType(ctx context.Context, start, end int
 func (dq *DefaultQuery) fetchQuery(ctx context.Context, path string, params url.Values, target interface{}) error {
 	if dq.storageFilterType != "" {
 		params.Set("extra_label", "instance_type="+dq.storageFilterType)
+		params.Set("query", storageFilteredSummaryExpr(params.Get("query"), dq.storageFilterType))
+		return dq.executeQuery(ctx, path, params, target)
 	}
 	err := dq.executeQuery(ctx, path, params, target)
 	if dq.storageFallbackType != "" && summaryScanLimit(err) && ctx.Err() == nil {
@@ -586,8 +593,11 @@ func (dq *DefaultQuery) fetchQuery(ctx context.Context, path string, params url.
 // The caller enforces the exact type on every storage selector via extra_label.
 // Remove the now-redundant type filter and aggregation key. In particular,
 // VM reserves much more memory for a grouped sum than for an ungrouped Other
-// total, even if there is only one type. Only parse on the exceptional path.
+// total, even if there is only one type.
 func storageFilteredSummaryExpr(query, instanceType string) string {
+	if !strings.HasPrefix(query, "label_match(") {
+		return query
+	}
 	expr, err := metricsql.Parse(query)
 	if err != nil {
 		return query
