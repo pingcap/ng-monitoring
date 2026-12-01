@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pingcap/ng-monitoring/component/topsql/query"
@@ -28,6 +29,7 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 	} {
 		s.Run(tc.order+"-"+tc.instanceType, func() {
 			instance := "incremental-" + tc.order + "-" + tc.instanceType
+			var mu sync.Mutex
 			line := func(metric, sql, plan, table string, offset, value int) string {
 				return fmt.Sprintf("%s{instance=%q,instance_type=%q,sql_digest=%q,plan_digest=%q,table=%q} %d %d\n", metric, instance, tc.instanceType, sql, plan, table, value, (testBaseTs+uint64(offset))*1000)
 			}
@@ -53,10 +55,12 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 				}
 				timeseries.SelectHandler(w, r)
 				if main {
+					trace := w.(*utils.ResponseWriter).Body.String()
+					mu.Lock()
 					mainQueries++
 					mainExpressions = append(mainExpressions, expr)
-					trace := w.(*utils.ResponseWriter).Body.String()
 					s.GreaterOrEqual(strings.Count(trace, "with incremental aggregation sum()"), 2, "both metric scans must aggregate incrementally: %s", trace)
+					mu.Unlock()
 				}
 			}, s.docDB)
 			var items []query.SummaryItem
@@ -110,11 +114,18 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 }
 
 func (s *testTopSQLSuite) importSummarySamples(lines string) {
+	s.Require().NoError(writeSummarySamples(lines))
+}
+
+func writeSummarySamples(lines string) error {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/import/prometheus", strings.NewReader(lines))
 	w := httptest.NewRecorder()
 	timeseries.InsertHandler(w, req)
-	s.Require().Equal(http.StatusNoContent, w.Code, w.Body.String())
+	if w.Code != http.StatusNoContent {
+		return fmt.Errorf("sample import returned HTTP %d: %s", w.Code, w.Body.String())
+	}
 	vmstorage.Storage.DebugFlush()
+	return nil
 }
 
 func (s *testTopSQLSuite) TestSummaryUnlimitedTableAggregation() {
@@ -284,5 +295,152 @@ func (s *testTopSQLSuite) TestGroupedSummaryWithOneSidedSamples() {
 			got[item.Text] = item.NetworkBytesSum + item.LogicalIoBytesSum
 		}
 		s.Equal(tc.want, got)
+	}
+}
+func (s *testTopSQLSuite) TestSummaryAllOrderBySparseLateAndRegion() {
+	// 1. Late-arriving digest after Phase 1 when len(named) <= top and no native "".
+	// Phase 2 must still query Other so the post-ranking digest is included rather than dropped.
+	lateInstance := "late-arriving-below-top"
+	s.importSummarySamples(fmt.Sprintf("cpu_time{instance=%q,instance_type=\"tikv\",sql_digest=\"aa\",plan_digest=\"p1\",table=\"t1\"} 150 %d\n", lateInstance, testBaseTs*1000))
+	var inserted sync.Once
+	dqLate := query.NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+		timeseries.SelectHandler(w, r)
+		if strings.HasPrefix(r.URL.Query().Get("query"), "topk(") {
+			inserted.Do(func() {
+				s.importSummarySamples(fmt.Sprintf("cpu_time{instance=%q,instance_type=\"tikv\",sql_digest=\"bb\",plan_digest=\"p1\",table=\"t1\"} 1000 %d\n", lateInstance, testBaseTs*1000))
+			})
+		}
+	}, s.docDB)
+	var lateItems []query.SummaryItem
+	s.Require().NoError(dqLate.Summary(context.Background(), int(testBaseTs), int(testBaseTs+6), 6, 5, lateInstance, "tikv", &lateItems, query.OrderByCPU))
+	s.Require().Len(lateItems, 2)
+	var lateTotal uint64
+	var sawOther bool
+	for _, it := range lateItems {
+		lateTotal += it.CPUTimeMs
+		if it.IsOther {
+			sawOther = true
+			s.Equal(uint64(1000), it.CPUTimeMs)
+		}
+	}
+	s.True(sawOther)
+	s.Equal(uint64(1150), lateTotal)
+
+	// 2. All 6 order_by modes + group_by=region on sparse instance (omits sql_digest!="" on normal path).
+	instance := "all-dimensions-sparse-region"
+	bgInstance := "all-dimensions-bg"
+	var lines strings.Builder
+	for i := 1; i <= 100; i++ {
+		labels := fmt.Sprintf("instance=%q,instance_type=\"tikv\",sql_digest=\"bg%062x\",plan_digest=\"01\",table=\"t1\"", bgInstance, i)
+		for _, metric := range []string{"cpu_time", "network_in_bytes", "logical_read_bytes", "rocksdb_block_read_count"} {
+			fmt.Fprintf(&lines, "%s{%s} 1 %d\n", metric, labels, testBaseTs*1000)
+		}
+	}
+	sqlSpecs := []struct {
+		digest                                  string
+		cpu, netIn, netOut, lRead, lWrite, blkR uint64
+	}{
+		{"aa", 300, 10, 20, 50, 5, 10},
+		{"bb", 100, 200, 100, 30, 300, 20},
+		{"cc", 50, 30, 10, 400, 20, 500},
+	}
+	for _, spec := range sqlSpecs {
+		labels := fmt.Sprintf("instance=%q,instance_type=\"tikv\",sql_digest=%q,plan_digest=\"p1\",table=\"t1\"", instance, spec.digest)
+		ts := testBaseTs * 1000
+		fmt.Fprintf(&lines, "cpu_time{%s} %d %d\n", labels, spec.cpu, ts)
+		fmt.Fprintf(&lines, "network_in_bytes{%s} %d %d\n", labels, spec.netIn, ts)
+		fmt.Fprintf(&lines, "network_out_bytes{%s} %d %d\n", labels, spec.netOut, ts)
+		fmt.Fprintf(&lines, "logical_read_bytes{%s} %d %d\n", labels, spec.lRead, ts)
+		fmt.Fprintf(&lines, "logical_write_bytes{%s} %d %d\n", labels, spec.lWrite, ts)
+		fmt.Fprintf(&lines, "rocksdb_block_read_count{%s} %d %d\n", labels, spec.blkR, ts)
+		fmt.Fprintf(&lines, "sql_exec_count{%s} 2 %d\n", labels, ts)
+	}
+	regionLabels := fmt.Sprintf("instance=%q,instance_type=\"tikv\",region_id=\"42\"", instance)
+	for metric, val := range map[string]uint64{
+		"region_cpu_time":                 11,
+		"region_network_in_bytes":         22,
+		"region_network_out_bytes":        33,
+		"region_logical_read_bytes":       44,
+		"region_logical_write_bytes":      55,
+		"region_rocksdb_block_read_count": 66,
+	} {
+		fmt.Fprintf(&lines, "%s{%s} %d %d\n", metric, regionLabels, val, testBaseTs*1000)
+	}
+	s.importSummarySamples(lines.String())
+
+	for _, tc := range []struct {
+		order       string
+		wantTop     string
+		wantTopVal  uint64
+		wantTotal   uint64
+		value       func(query.SummaryItem) uint64
+		regionValue func(query.SummaryByItem) uint64
+		wantRegion  uint64
+	}{
+		{
+			order: query.OrderByCPU, wantTop: "aa", wantTopVal: 300, wantTotal: 450,
+			value:       func(it query.SummaryItem) uint64 { return it.CPUTimeMs },
+			regionValue: func(it query.SummaryByItem) uint64 { return it.CPUTimeMsSum }, wantRegion: 11,
+		},
+		{
+			order: query.OrderByNetwork, wantTop: "bb", wantTopVal: 300, wantTotal: 370,
+			value:       func(it query.SummaryItem) uint64 { return it.NetworkBytes },
+			regionValue: func(it query.SummaryByItem) uint64 { return it.NetworkBytesSum }, wantRegion: 55,
+		},
+		{
+			order: query.OrderByLogicalIO, wantTop: "cc", wantTopVal: 420, wantTotal: 805,
+			value:       func(it query.SummaryItem) uint64 { return it.LogicalIoBytes },
+			regionValue: func(it query.SummaryByItem) uint64 { return it.LogicalIoBytesSum }, wantRegion: 99,
+		},
+		{
+			order: query.OrderByLogicalRead, wantTop: "cc", wantTopVal: 400, wantTotal: 480,
+			value:       func(it query.SummaryItem) uint64 { return it.LogicalReadBytes },
+			regionValue: func(it query.SummaryByItem) uint64 { return it.LogicalReadBytesSum }, wantRegion: 44,
+		},
+		{
+			order: query.OrderByLogicalWrite, wantTop: "bb", wantTopVal: 300, wantTotal: 325,
+			value:       func(it query.SummaryItem) uint64 { return it.LogicalWriteBytes },
+			regionValue: func(it query.SummaryByItem) uint64 { return it.LogicalWriteBytesSum }, wantRegion: 55,
+		},
+		{
+			order: query.OrderByBlockRead, wantTop: "cc", wantTopVal: 500, wantTotal: 530,
+			value:       func(it query.SummaryItem) uint64 { return it.RocksdbBlockReadCount },
+			regionValue: func(it query.SummaryByItem) uint64 { return it.RocksdbBlockReadCountSum }, wantRegion: 66,
+		},
+	} {
+		s.Run(tc.order, func() {
+			var qmu sync.Mutex
+			var queries []string
+			dq := query.NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
+				qmu.Lock()
+				queries = append(queries, r.URL.Query().Get("query"))
+				qmu.Unlock()
+				timeseries.SelectHandler(w, r)
+			}, s.docDB)
+
+			var items []query.SummaryItem
+			s.Require().NoError(dq.Summary(context.Background(), int(testBaseTs), int(testBaseTs+6), 6, 5, instance, "tikv", &items, tc.order))
+			s.Require().Len(items, 3)
+
+			var total uint64
+			byDigest := make(map[string]uint64, len(items))
+			for _, it := range items {
+				s.False(it.IsOther)
+				v := tc.value(it)
+				byDigest[it.SQLDigest] = v
+				total += v
+			}
+			s.Equal(tc.wantTopVal, byDigest[tc.wantTop])
+			s.Equal(tc.wantTotal, total)
+			for _, q := range queries {
+				s.NotContains(q, `sql_digest!=""`)
+			}
+
+			var byItems []query.SummaryByItem
+			s.Require().NoError(dq.SummaryBy(int(testBaseTs), int(testBaseTs+6), 6, 5, instance, "tikv", query.AggByRegionID, &byItems, tc.order))
+			s.Require().Len(byItems, 1)
+			s.Equal("42", byItems[0].Text)
+			s.Equal(tc.wantRegion, tc.regionValue(byItems[0]))
+		})
 	}
 }

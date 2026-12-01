@@ -69,7 +69,13 @@ up to one second. A zero, negative, or malformed window returns HTTP 400.
 
 For `top > 0`, Summary ranks SQL digests by cumulative usage of the selected metric
 in the embedded VictoriaMetrics engine, then fetches the selected SQL/plan curves
-and an Other aggregate. Different table series for the same SQL/plan are summed.
+and an Other aggregate. Primary curves are read before auxiliary metrics. Independent reads
+within each stage share half of VM’s configured `search.maxConcurrentRequests` across requests, rounded down
+and bounded to one through six slots.
+After contention for VM memory or query slots, unfinished reads retry once serially
+within the caller's budget. Different table series for the same SQL/plan are summed.
+Network and logical IO summaries count a missing input/output or read/write side
+as zero.
 Large selections are batched to fit the query length limit; an oversized Other
 filter uses the overall total minus the selected totals.
 

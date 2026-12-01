@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -129,6 +130,7 @@ func TestNegativeOtherDifferenceFailsQuery(t *testing.T) {
 	}
 	for _, auxiliary := range []bool{false, true} {
 		t.Run(fmt.Sprintf("auxiliary=%t", auxiliary), func(t *testing.T) {
+			var mu sync.Mutex
 			selectedReads, totalReads := 0, 0
 			dq := NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/api/v1/series" {
@@ -151,22 +153,30 @@ func TestNegativeOtherDifferenceFailsQuery(t *testing.T) {
 					_, _ = w.Write([]byte(ranking.String()))
 					return
 				}
+				isRange := r.URL.Path == "/api/v1/query_range"
+				isTargetMetric := auxiliary || strings.Contains(expr, "cpu_time")
 				result := `{"status":"success","data":{"result":[]}}`
-				if strings.Contains(expr, "sql_digest=~") {
-					selectedReads++
-					if strings.Contains(expr, digests[0]) {
-						if auxiliary {
-							result = fmt.Sprintf(`{"status":"success","data":{"result":[{"metric":{"sql_digest":%q,"plan_digest":"plan"},"value":[100,"10"]}]}}`, digests[0])
-						} else {
-							result = fmt.Sprintf(`{"status":"success","data":{"result":[{"metric":{"sql_digest":%q,"plan_digest":"plan"},"values":[[100,"10"]]}]}}`, digests[0])
+				if isTargetMetric {
+					if strings.Contains(expr, "sql_digest=~") {
+						mu.Lock()
+						selectedReads++
+						mu.Unlock()
+						if strings.Contains(expr, digests[0]) {
+							if isRange {
+								result = fmt.Sprintf(`{"status":"success","data":{"result":[{"metric":{"sql_digest":%q,"plan_digest":"plan"},"values":[[100,"10"]]}]}}`, digests[0])
+							} else {
+								result = fmt.Sprintf(`{"status":"success","data":{"result":[{"metric":{"sql_digest":%q,"plan_digest":"plan"},"value":[100,"10"]}]}}`, digests[0])
+							}
 						}
-					}
-				} else {
-					totalReads++
-					if auxiliary {
-						result = `{"status":"success","data":{"result":[{"metric":{},"value":[100,"9"]}]}}`
 					} else {
-						result = `{"status":"success","data":{"result":[{"metric":{},"values":[[100,"9"]]}]}}`
+						mu.Lock()
+						totalReads++
+						mu.Unlock()
+						if isRange {
+							result = `{"status":"success","data":{"result":[{"metric":{},"values":[[100,"9"]]}]}}`
+						} else {
+							result = `{"status":"success","data":{"result":[{"metric":{},"value":[100,"9"]}]}}`
+						}
 					}
 				}
 				_, _ = w.Write([]byte(result))
