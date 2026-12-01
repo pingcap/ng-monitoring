@@ -394,3 +394,33 @@ func TestSharedSummaryBudget(t *testing.T) {
 	require.Equal(t, a.summarySlots, b.summarySlots)
 	require.Equal(t, cap(newSummarySlots(flag.CommandLine)), cap(a.summarySlots))
 }
+
+func TestSummaryStrictPlanContention(t *testing.T) {
+	var calls int
+	dq := newSummaryQueryFixture(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		require.Equal(t, "instance_type=tikv", r.URL.Query().Get("extra_label"))
+		require.NotContains(t, r.URL.Query().Get("query"), "label_match(")
+		http.Error(w, "total available memory for concurrent requests: 4 MiB", http.StatusUnprocessableEntity)
+	}, summaryTestMetaDB{})
+	var items []SummaryItem
+	err := dq.Summary(context.Background(), 100, 200, 2, -1, "node", "tikv", &items, OrderByCPU)
+	require.ErrorContains(t, err, "total available memory")
+	require.Equal(t, 2, calls)
+}
+
+func TestPhase2RetriesFirstContentionInSerialTail(t *testing.T) {
+	tasks := make([]func(context.Context) error, 4)
+	attempts := make([]int, len(tasks))
+	for i := range tasks {
+		tasks[i] = func(context.Context) error {
+			attempts[i]++
+			if attempts[i] == 1 {
+				return errors.New("total available memory for concurrent requests: 4 MiB")
+			}
+			return nil
+		}
+	}
+	require.NoError(t, runBoundedTasks(context.Background(), make(chan struct{}, 2), 2, tasks))
+	require.Equal(t, []int{2, 2, 2, 2}, attempts)
+}
