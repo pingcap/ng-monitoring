@@ -516,7 +516,7 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 		return err
 	}
 
-	return applySummaryExtraFields(ctx, startSecs, endSecs, auxMaps, fill)
+	return applySummaryExtraFields(ctx, startSecs, endSecs, orderBy, auxMaps, fill)
 }
 
 func (dq *DefaultQuery) Instances(startSecs, endSecs int, fill *[]InstanceItem) error {
@@ -1618,7 +1618,38 @@ func buildOrderBySummaryByTopQuery(orderBy string, windowSecs int, instance, ins
 	return fmt.Sprintf("topk_avg(%d, %s, \"%s=other\")", top, base, aggBy), nil
 }
 
-func applySummaryExtraFields(ctx context.Context, startSecs, endSecs int, auxMaps [len(summaryAuxMetrics)]map[RecordKey]float64, fill *[]SummaryItem) error {
+// A plan with no block reads can have auxiliary samples but no primary curve.
+// Keep its samples in the selected SQL total without creating a plan curve or
+// letting the remaining-map aggregation count them in Other.
+func takeUnchartedPlanTotals(ctx context.Context, items []SummaryItem, auxMaps [len(summaryAuxMetrics)]map[RecordKey]float64) (map[string][len(summaryAuxMetrics)]float64, error) {
+	totals := make(map[string][len(summaryAuxMetrics)]float64, len(items))
+	charted := make(map[RecordKey]struct{})
+	for _, item := range items {
+		if item.IsOther {
+			continue
+		}
+		totals[item.SQLDigest] = [len(summaryAuxMetrics)]float64{}
+		for _, plan := range item.Plans {
+			charted[RecordKey{SQLDigest: item.SQLDigest, PlanDigest: plan.PlanDigest}] = struct{}{}
+		}
+	}
+	for i, values := range auxMaps {
+		for key, value := range values {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			total, selected := totals[key.SQLDigest]
+			if _, visible := charted[key]; selected && !visible {
+				total[i] += value
+				totals[key.SQLDigest] = total
+				delete(values, key)
+			}
+		}
+	}
+	return totals, nil
+}
+
+func applySummaryExtraFields(ctx context.Context, startSecs, endSecs int, orderBy string, auxMaps [len(summaryAuxMetrics)]map[RecordKey]float64, fill *[]SummaryItem) error {
 	// rangeSecs never to be 0 because startSecs <= endSecs
 	rangeSecs := float64(endSecs - startSecs + 1)
 
@@ -1627,6 +1658,15 @@ func applySummaryExtraFields(ctx context.Context, startSecs, endSecs int, auxMap
 	sumExecMap := auxMaps[2]
 	sumReadRowMap := auxMaps[3]
 	sumReadIndexMap := auxMaps[4]
+
+	var uncharted map[string][len(summaryAuxMetrics)]float64
+	if orderBy == OrderByBlockRead {
+		var err error
+		uncharted, err = takeUnchartedPlanTotals(ctx, *fill, auxMaps)
+		if err != nil {
+			return err
+		}
+	}
 
 	var othersItem *SummaryItem
 	for i, item := range *fill {
@@ -1643,11 +1683,9 @@ func applySummaryExtraFields(ctx context.Context, startSecs, endSecs int, auxMap
 			continue
 		}
 
-		overallDurationNs := 0.0
-		overallDurationCount := 0.0
-		overallExecCount := 0.0
-		overallReadRows := 0.0
-		overallReadIndexes := 0.0
+		extra := uncharted[item.SQLDigest]
+		overallDurationNs, overallDurationCount, overallExecCount := extra[0], extra[1], extra[2]
+		overallReadRows, overallReadIndexes := extra[3], extra[4]
 		for j, p := range item.Plans {
 			k := RecordKey{SQLDigest: item.SQLDigest, PlanDigest: p.PlanDigest}
 			durationNs := sumDurationMap[k]
