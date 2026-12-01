@@ -96,6 +96,12 @@ logical IO summaries count a missing input/output or read/write side as zero.
 Large selections are batched to fit the query length limit; an oversized Other
 filter uses the overall total minus the selected totals.
 
+By Query checks the low-cardinality `instance` topology series for the requested
+address and historical interval. When only the requested type is registered,
+VM can scan by address and filter the grouped results by type. Missing, ambiguous
+or unavailable topology uses an exact storage type filter from the first read.
+The result filter also isolates samples arriving ahead of topology updates.
+
 Ranking and subsequent reads do not share a snapshot. The selected SQL set stays
 fixed for a request, while late samples can change its curves, plans, and Other.
 In the total-minus-selected fallback, samples added to selected SQLs between reads
