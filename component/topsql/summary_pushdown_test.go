@@ -121,16 +121,11 @@ func writeSummarySamples(lines string) error {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/import/prometheus", strings.NewReader(lines))
 	w := httptest.NewRecorder()
 	timeseries.InsertHandler(w, req)
-<<<<<<< HEAD
-	s.Require().Equal(http.StatusNoContent, w.Code, w.Body.String())
-	vmstorage.DebugFlush()
-=======
 	if w.Code != http.StatusNoContent {
 		return fmt.Errorf("sample import returned HTTP %d: %s", w.Code, w.Body.String())
 	}
-	vmstorage.Storage.DebugFlush()
+	vmstorage.DebugFlush()
 	return nil
->>>>>>> 3675ba5 (topsql: parallelize Summary phase-2 TSDB queries with bounded concurrency (#401))
 }
 
 func (s *testTopSQLSuite) TestSummaryUnlimitedTableAggregation() {
