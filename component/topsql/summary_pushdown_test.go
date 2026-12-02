@@ -259,3 +259,48 @@ func (s *testTopSQLSuite) TestSummaryAuxiliaryAggregation() {
 		}
 	}
 }
+
+func (s *testTopSQLSuite) TestBlockReadAuxiliaryOnlyPlan() {
+	const instance = "sparse-block-read-plans"
+	var samples strings.Builder
+	add := func(metric, sql, plan string, value int) {
+		fmt.Fprintf(&samples, "%s{instance=%q,instance_type=\"tikv\",sql_digest=%q,plan_digest=%q} %d %d\n",
+			metric, instance, sql, plan, value, testBaseTs*1000)
+	}
+	add("rocksdb_block_read_count", "aa", "11", 10)
+	add("read_row", "aa", "11", 3)
+	add("read_row", "aa", "22", 7)
+	add("read_index", "aa", "22", 4)
+	add("sql_exec_count", "aa", "22", 6)
+	add("sql_duration_sum", "aa", "11", 3000000)
+	add("sql_duration_count", "aa", "11", 1)
+	add("sql_duration_sum", "aa", "22", 21000000)
+	add("sql_duration_count", "aa", "22", 3)
+	add("rocksdb_block_read_count", "bb", "33", 1)
+	add("read_row", "bb", "33", 2)
+	s.importSummarySamples(samples.String())
+
+	for _, top := range []int{1, 0} {
+		var items []query.SummaryItem
+		s.Require().NoError(s.dq.Summary(context.Background(), int(testBaseTs), int(testBaseTs),
+			1, top, instance, "tikv", &items, query.OrderByBlockRead))
+		s.Require().Len(items, 2)
+		for _, item := range items {
+			if item.SQLDigest == "aa" {
+				s.Equal(uint64(10), item.RocksdbBlockReadCount)
+				s.Equal(10.0, item.ScanRecordsPerSec)
+				s.Equal(4.0, item.ScanIndexesPerSec)
+				s.Equal(6.0, item.ExecCountPerSec)
+				s.Equal(6.0, item.DurationPerExecMs)
+				s.Require().Len(item.Plans, 1)
+				s.Equal("11", item.Plans[0].PlanDigest)
+				s.Equal(3.0, item.Plans[0].ScanRecordsPerSec)
+			} else {
+				s.Equal(top == 1, item.IsOther)
+				s.Equal(uint64(1), item.RocksdbBlockReadCount)
+				s.Equal(2.0, item.ScanRecordsPerSec)
+				s.Zero(item.ScanIndexesPerSec)
+			}
+		}
+	}
+}
