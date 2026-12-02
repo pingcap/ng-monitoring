@@ -186,6 +186,145 @@ func (dq *DefaultQuery) SummaryBy(startSecs, endSecs, windowSecs, top int, insta
 	return nil
 }
 
+<<<<<<< HEAD
+=======
+const maxSummaryQueryConcurrency = 6
+
+var summaryAuxMetrics = [...]string{
+	store.MetricNameSQLDurationSum,
+	store.MetricNameSQLDurationCount,
+	store.MetricNameSQLExecCount,
+	store.MetricNameReadRow,
+	store.MetricNameReadIndex,
+}
+
+func summaryQueryConcurrency() int {
+	return min(maxSummaryQueryConcurrency, max(1, runtime.GOMAXPROCS(0)))
+}
+
+// NGM constructs its query readers after vmselect.Init has sized the VM queue.
+var sharedSummarySlots = sync.OnceValue(func() chan struct{} {
+	return newSummarySlots(flag.CommandLine)
+})
+
+func newSummarySlots(flags *flag.FlagSet) chan struct{} {
+	limit := 1
+	if f := flags.Lookup("search.maxConcurrentRequests"); f != nil {
+		if n, err := strconv.Atoi(f.Value.String()); err == nil {
+			limit = max(1, min(6, n/2))
+		}
+	}
+	return make(chan struct{}, limit)
+}
+
+func runSummaryTask(ctx context.Context, task func(context.Context) error) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			log.Error("Top SQL query worker panicked", zap.Any("panic", v), zap.Stack("stack"))
+			err = errors.New("Top SQL query worker panicked")
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return task(ctx)
+}
+
+func summaryVMContention(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "total available memory for concurrent requests:") ||
+		strings.Contains(msg, "since -search.maxConcurrentRequests=")
+}
+
+// A failed VM admission can be retried after concurrent reads drain. Tasks
+// publish independent results and must tolerate a second attempt.
+func runBoundedTasks(ctx context.Context, summarySlots chan struct{}, limit int, tasks []func(context.Context) error) error {
+	if len(tasks) == 0 {
+		return ctx.Err()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case summarySlots <- struct{}{}:
+		defer func() { <-summarySlots }()
+	}
+	workers := 1
+reserve:
+	for workers < min(limit, len(tasks)) {
+		select {
+		case summarySlots <- struct{}{}:
+			workers++
+		default:
+			break reserve
+		}
+	}
+	runSerial := func(task func(context.Context) error, firstAttempt bool) error {
+		err := runSummaryTask(ctx, task)
+		if firstAttempt && err != nil && summaryVMContention(err) {
+			return runSummaryTask(ctx, task)
+		}
+		return err
+	}
+	if workers == 1 {
+		for _, task := range tasks {
+			if err := runSerial(task, true); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	taskCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var nextIdx atomic.Int64
+	var firstErr error
+	var errOnce sync.Once
+	completed := make([]bool, len(tasks))
+	worker := func() {
+		for taskCtx.Err() == nil {
+			idx := int(nextIdx.Add(1) - 1)
+			if idx >= len(tasks) {
+				return
+			}
+			if err := runSummaryTask(taskCtx, tasks[idx]); err != nil {
+				if !summaryVMContention(err) {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+				}
+				return
+			}
+			completed[idx] = true
+		}
+	}
+	var wg sync.WaitGroup
+	for i := 1; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-summarySlots }()
+			worker()
+		}()
+	}
+	worker()
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	// Workers claim indices in order. After they drain, an unfinished task
+	// below this boundary already used its first attempt.
+	claimed := int(nextIdx.Load())
+	for i, done := range completed {
+		if !done {
+			if err := runSerial(tasks[i], i >= claimed); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+>>>>>>> 6972f7b (topsql: avoid repeated strict VM queries and retry unstarted tasks (#407))
 func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowSecs, top int, instance, instanceType string, fill *[]SummaryItem, orderBy string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -358,6 +497,77 @@ func (dq *DefaultQuery) fetchQueryRange(ctx context.Context, queryStr string, st
 // fetchQuery shares the request's remaining budget across TSDB calls. VM uses
 // timeout for cooperative execution checks; context also cancels queued work.
 func (dq *DefaultQuery) fetchQuery(ctx context.Context, path string, params url.Values, target interface{}) error {
+<<<<<<< HEAD
+=======
+	if dq.storageFilterType != "" {
+		params.Set("extra_label", "instance_type="+dq.storageFilterType)
+		params.Set("query", storageFilteredSummaryExpr(params.Get("query"), dq.storageFilterType))
+		return dq.executeQuery(ctx, path, params, target)
+	}
+	err := dq.executeQuery(ctx, path, params, target)
+	if dq.storageFallbackType != "" && summaryScanLimit(err) && ctx.Err() == nil {
+		params.Set("query", storageFilteredSummaryExpr(params.Get("query"), dq.storageFallbackType))
+		params.Set("extra_label", "instance_type="+dq.storageFallbackType)
+		return dq.executeQuery(ctx, path, params, target)
+	}
+	return err
+}
+
+// The caller enforces the exact type on every storage selector via extra_label.
+// Remove the now-redundant type filter and aggregation key. In particular,
+// VM reserves much more memory for a grouped sum than for an ungrouped Other
+// total, even if there is only one type.
+func storageFilteredSummaryExpr(query, instanceType string) string {
+	if !strings.HasPrefix(query, "label_match(") {
+		return query
+	}
+	expr, err := metricsql.Parse(query)
+	if err != nil {
+		return query
+	}
+	filter, ok := expr.(*metricsql.FuncExpr)
+	if !ok || filter.Name != "label_match" || len(filter.Args) != 3 {
+		return query
+	}
+	label, labelOK := filter.Args[1].(*metricsql.StringExpr)
+	pattern, patternOK := filter.Args[2].(*metricsql.StringExpr)
+	if !labelOK || label.S != "instance_type" || !patternOK || pattern.S != regexp.QuoteMeta(instanceType) {
+		return query
+	}
+	sum := filter.Args[0]
+	metricsql.VisitAll(sum, func(expr metricsql.Expr) {
+		aggr, ok := expr.(*metricsql.AggrFuncExpr)
+		if !ok || aggr.Name != "sum" || aggr.Modifier.Op != "by" {
+			return
+		}
+		keys := aggr.Modifier.Args
+		if len(keys) > 0 && keys[len(keys)-1] == "instance_type" {
+			aggr.Modifier.Args = keys[:len(keys)-1]
+			if len(aggr.Modifier.Args) == 0 {
+				aggr.Modifier = metricsql.ModifierExpr{}
+			}
+		}
+	})
+	return string(sum.AppendString(nil))
+}
+
+// A wider address scan may hit a series, sample or memory limit before
+// filtering the aggregated groups. Timeouts and cancellations retain their
+// normal behavior.
+func summaryScanLimit(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "the number of matching timeseries exceeds ") ||
+		strings.Contains(msg, "cannot select more than -search.maxSamplesPerQuery=") ||
+		strings.Contains(msg, "samples per series; either increase -search.maxSamplesPerSeries") ||
+		strings.Contains(msg, "according to -search.maxMemoryPerQuery=") ||
+		strings.Contains(msg, "total available memory for concurrent requests:")
+}
+
+func (dq *DefaultQuery) executeQuery(ctx context.Context, path string, params url.Values, target interface{}) error {
+>>>>>>> 6972f7b (topsql: avoid repeated strict VM queries and retry unstarted tasks (#407))
 	if err := ctx.Err(); err != nil {
 		return err
 	}
