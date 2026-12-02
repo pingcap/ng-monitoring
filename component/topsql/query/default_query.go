@@ -313,11 +313,7 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 		return err
 	}
 
-<<<<<<< HEAD
-	return dq.fillSummaryExtraFields(ctx, startSecs, endSecs, instance, instanceType, topDigests, top > 0, fill)
-=======
-	return applySummaryExtraFields(ctx, startSecs, endSecs, orderBy, auxMaps, fill)
->>>>>>> e73f01b (topsql: keep sparse block-read plan metrics with their SQL (#406))
+	return dq.fillSummaryExtraFields(ctx, startSecs, endSecs, instance, instanceType, topDigests, top > 0, orderBy, fill)
 }
 
 func (dq *DefaultQuery) Instances(startSecs, endSecs int, fill *[]InstanceItem) error {
@@ -1263,20 +1259,19 @@ func buildOrderBySummaryByTopQuery(orderBy string, windowSecs int, instance, ins
 	return fmt.Sprintf("topk_avg(%d, %s, \"%s=other\")", top, base, aggBy), nil
 }
 
-<<<<<<< HEAD
-func (dq *DefaultQuery) fillSummaryExtraFields(ctx context.Context, startSecs, endSecs int, instance, instanceType string, topDigests []string, topLimited bool, fill *[]SummaryItem) error {
-=======
+type summaryAuxTotals [5]float64
+
 // A plan with no block reads can have auxiliary samples but no primary curve.
 // Keep its samples in the selected SQL total without creating a plan curve or
 // letting the remaining-map aggregation count them in Other.
-func takeUnchartedPlanTotals(ctx context.Context, items []SummaryItem, auxMaps [len(summaryAuxMetrics)]map[RecordKey]float64) (map[string][len(summaryAuxMetrics)]float64, error) {
-	totals := make(map[string][len(summaryAuxMetrics)]float64, len(items))
+func takeUnchartedPlanTotals(ctx context.Context, items []SummaryItem, auxMaps [len(summaryAuxTotals{})]map[RecordKey]float64) (map[string]summaryAuxTotals, error) {
+	totals := make(map[string]summaryAuxTotals, len(items))
 	charted := make(map[RecordKey]struct{})
 	for _, item := range items {
 		if item.IsOther {
 			continue
 		}
-		totals[item.SQLDigest] = [len(summaryAuxMetrics)]float64{}
+		totals[item.SQLDigest] = summaryAuxTotals{}
 		for _, plan := range item.Plans {
 			charted[RecordKey{SQLDigest: item.SQLDigest, PlanDigest: plan.PlanDigest}] = struct{}{}
 		}
@@ -1297,8 +1292,7 @@ func takeUnchartedPlanTotals(ctx context.Context, items []SummaryItem, auxMaps [
 	return totals, nil
 }
 
-func applySummaryExtraFields(ctx context.Context, startSecs, endSecs int, orderBy string, auxMaps [len(summaryAuxMetrics)]map[RecordKey]float64, fill *[]SummaryItem) error {
->>>>>>> e73f01b (topsql: keep sparse block-read plan metrics with their SQL (#406))
+func (dq *DefaultQuery) fillSummaryExtraFields(ctx context.Context, startSecs, endSecs int, instance, instanceType string, topDigests []string, topLimited bool, orderBy string, fill *[]SummaryItem) error {
 	// rangeSecs never to be 0 because startSecs <= endSecs
 	rangeSecs := float64(endSecs - startSecs + 1)
 
@@ -1332,9 +1326,10 @@ func applySummaryExtraFields(ctx context.Context, startSecs, endSecs int, orderB
 		return err
 	}
 
-	var uncharted map[string][len(summaryAuxMetrics)]float64
+	var uncharted map[string]summaryAuxTotals
 	if orderBy == OrderByBlockRead {
 		var err error
+		auxMaps := [...]map[RecordKey]float64{sumDurationMap, sumDurationCountMap, sumExecMap, sumReadRowMap, sumReadIndexMap}
 		uncharted, err = takeUnchartedPlanTotals(ctx, *fill, auxMaps)
 		if err != nil {
 			return err
