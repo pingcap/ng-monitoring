@@ -271,7 +271,6 @@ func (s *testTopSQLSuite) TestSummaryAuxiliaryAggregation() {
 	}
 }
 
-<<<<<<< HEAD
 func (s *testTopSQLSuite) TestGroupedSummaryWithOneSidedSamples() {
 	const instance = "one-sided-io"
 	labels := `instance="one-sided-io",instance_type="tikv"`
@@ -443,7 +442,9 @@ func (s *testTopSQLSuite) TestSummaryAllOrderBySparseLateAndRegion() {
 			s.Equal("42", byItems[0].Text)
 			s.Equal(tc.wantRegion, tc.regionValue(byItems[0]))
 		})
-=======
+	}
+}
+
 func (s *testTopSQLSuite) TestBlockReadAuxiliaryOnlyPlan() {
 	const instance = "sparse-block-read-plans"
 	var samples strings.Builder
@@ -486,6 +487,5 @@ func (s *testTopSQLSuite) TestBlockReadAuxiliaryOnlyPlan() {
 				s.Zero(item.ScanIndexesPerSec)
 			}
 		}
->>>>>>> e73f01b (topsql: keep sparse block-read plan metrics with their SQL (#406))
 	}
 }
