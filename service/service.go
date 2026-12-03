@@ -12,7 +12,7 @@ import (
 	"go.uber.org/zap"
 )
 
-func Init(cfg *config.Config, docDB docdb.DocDB, dashboardAuthToken string) {
+func Init(cfg *config.Config, docDB docdb.DocDB, validateDashboardToken func(string) bool) {
 	vmAllowlist, err := http.LoadVictoriaMetricsAllowlist(cfg.HTTP.VictoriaMetricsAllowlistFile)
 	if err != nil {
 		log.Fatal("failed to load VictoriaMetrics HTTP API allowlist", zap.Error(err))
@@ -27,7 +27,7 @@ func Init(cfg *config.Config, docDB docdb.DocDB, dashboardAuthToken string) {
 	}
 
 	go utils.GoWithRecovery(func() {
-		http.ServeHTTP(&cfg.Log, listener, docDB, vmAllowlist, dashboardAuthToken)
+		http.ServeHTTP(&cfg.Log, listener, docDB, vmAllowlist, validateDashboardToken)
 	}, nil)
 
 	log.Info(

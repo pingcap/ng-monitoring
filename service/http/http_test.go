@@ -50,7 +50,8 @@ func TestRequireDashboardAuth(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	protected := router.Group("/protected")
-	protected.Use(requireDashboardAuth("test-token"))
+	expectedToken := "test-token"
+	protected.Use(requireDashboardAuth(func(token string) bool { return token == expectedToken }))
 	protected.GET("", successHandler)
 	router.GET("/public", successHandler)
 
@@ -68,7 +69,28 @@ func TestRequireDashboardAuth(t *testing.T) {
 	router.ServeHTTP(response, request)
 	require.Equal(t, http.StatusNoContent, response.Code)
 
+	// Authentication must read the live validator instead of capturing the
+	// startup token. Replacement takes effect without rebuilding the router.
+	expectedToken = "replacement-token"
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	require.Equal(t, http.StatusUnauthorized, response.Code)
+	request.Header.Set(DashboardAuthHeader, expectedToken)
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	require.Equal(t, http.StatusNoContent, response.Code)
+
 	require.Equal(t, http.StatusNoContent, performRequest(router, http.MethodGet, "/public").Code)
+}
+
+func TestRequireDashboardAuthFailsClosed(t *testing.T) {
+	router := gin.New()
+	router.GET("/protected", requireDashboardAuth(nil), successHandler)
+	request := httptest.NewRequest(http.MethodGet, "/protected", nil)
+	request.Header.Set(DashboardAuthHeader, "any-token")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	require.Equal(t, http.StatusUnauthorized, response.Code)
 }
 
 func TestVictoriaMetricsRejectsUnlistedAPIs(t *testing.T) {

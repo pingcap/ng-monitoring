@@ -24,3 +24,5 @@ jobs:
         run: make lint
       - name: Test
         run: make test
+      - name: Test Dashboard token rotation with race detection
+        run: go test -race -count=1 ./component/topology ./service/http -run 'TestDashboardAuth|TestRequireDashboardAuth'

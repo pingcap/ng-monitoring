@@ -129,7 +129,7 @@ func main() {
 	}
 	defer conprof.Stop()
 
-	service.Init(cfg, docDB, topology.GetDashboardAuthToken())
+	service.Init(cfg, docDB, topology.ValidateDashboardAuthToken)
 	defer service.Stop()
 
 	ctx, cancel := context.WithCancel(context.Background())
