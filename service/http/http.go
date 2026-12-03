@@ -1,7 +1,6 @@
 package http
 
 import (
-	"crypto/subtle"
 	"io"
 	"net"
 	"net/http"
@@ -28,7 +27,7 @@ var (
 
 const DashboardAuthHeader = "X-Ng-Monitoring-Dashboard-Token"
 
-func ServeHTTP(l *config.Log, listener net.Listener, docDB docdb.DocDB, vmAllowlist VictoriaMetricsAllowlist, dashboardAuthToken string) {
+func ServeHTTP(l *config.Log, listener net.Listener, docDB docdb.DocDB, vmAllowlist VictoriaMetricsAllowlist, validateDashboardToken func(string) bool) {
 	gin.SetMode(gin.ReleaseMode)
 	ng := gin.New()
 
@@ -60,7 +59,7 @@ func ServeHTTP(l *config.Log, listener net.Listener, docDB docdb.DocDB, vmAllowl
 	// plans, and profiles. Keep them behind a credential that is advertised to
 	// Dashboard through the existing PD topology entry.
 	dashboardOnly := ng.Group("")
-	dashboardOnly.Use(requireDashboardAuth(dashboardAuthToken))
+	dashboardOnly.Use(requireDashboardAuth(validateDashboardToken))
 	configGroup := dashboardOnly.Group("/config")
 	config.HTTPService(configGroup, docDB)
 	topSQLGroup := dashboardOnly.Group("/topsql")
@@ -85,11 +84,10 @@ func ServeHTTP(l *config.Log, listener net.Listener, docDB docdb.DocDB, vmAllowl
 	}
 }
 
-func requireDashboardAuth(expectedToken string) gin.HandlerFunc {
+func requireDashboardAuth(validateToken func(string) bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		providedToken := c.GetHeader(DashboardAuthHeader)
-		if expectedToken == "" || len(providedToken) != len(expectedToken) ||
-			subtle.ConstantTimeCompare([]byte(providedToken), []byte(expectedToken)) != 1 {
+		if providedToken == "" || validateToken == nil || !validateToken(providedToken) {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 				"status":  "error",
 				"message": "dashboard authentication required",

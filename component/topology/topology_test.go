@@ -89,10 +89,9 @@ func TestTopology(t *testing.T) {
 	require.Equal(t, uint64(12020), syncer.serverInfo.Port)
 	require.Equal(t, "b225682e6660cb617b8f4ccc77da252f845f411c", syncer.serverInfo.GitHash)
 	require.True(t, syncer.serverInfo.StartTimestamp > 0)
-	require.Equal(t, dashboardAuthScheme, syncer.serverInfo.DashboardAuth.Scheme)
-	require.NotEmpty(t, syncer.serverInfo.DashboardAuth.Token)
+	require.NotEmpty(t, syncer.dashboardAuth.currentToken())
 	syncer.serverInfo.StartTimestamp = 1639643120
-	syncer.serverInfo.DashboardAuth.Token = "test-dashboard-token"
+	syncer.dashboardAuth = newDashboardAuthTokens("test-dashboard-token", time.Now())
 	err = syncer.newTopologySessionAndStoreServerInfo()
 	require.NoError(t, err)
 
@@ -149,12 +148,12 @@ func TestTopology(t *testing.T) {
 	// Test invalid address
 	cfg.AdvertiseAddress = "abcd"
 	config.StoreGlobalConfig(cfg)
-	serverInfo := getServerInfo("test-dashboard-token")
+	serverInfo := getServerInfo()
 	require.Equal(t, "", serverInfo.IP)
 	require.Equal(t, uint64(0), serverInfo.Port)
 	cfg.AdvertiseAddress = "abcd:x"
 	config.StoreGlobalConfig(cfg)
-	serverInfo = getServerInfo("test-dashboard-token")
+	serverInfo = getServerInfo()
 	require.Equal(t, "abcd", serverInfo.IP)
 	require.Equal(t, uint64(0), serverInfo.Port)
 }

@@ -2,9 +2,8 @@ package topology
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -41,6 +40,7 @@ type TopologySyncer struct {
 	topologySession     *concurrency.Session
 	serverInfo          *ServerInfo
 	serverInfoPublished bool
+	dashboardAuth       *dashboardAuthTokens
 	ctx                 context.Context
 	cancel              context.CancelFunc
 }
@@ -51,19 +51,12 @@ func NewTopologySyncer(do *domain.Domain) (*TopologySyncer, error) {
 		return nil, fmt.Errorf("generate dashboard authentication token: %w", err)
 	}
 	syncer := &TopologySyncer{
-		do:         do,
-		serverInfo: getServerInfo(dashboardAuthToken),
+		do:            do,
+		serverInfo:    getServerInfo(),
+		dashboardAuth: newDashboardAuthTokens(dashboardAuthToken, time.Now()),
 	}
 	syncer.ctx, syncer.cancel = context.WithCancel(context.Background())
 	return syncer, nil
-}
-
-func newDashboardAuthToken() (string, error) {
-	data := make([]byte, 32)
-	if _, err := rand.Read(data); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(data), nil
 }
 
 func (s *TopologySyncer) Start() {
@@ -104,6 +97,14 @@ func (s *TopologySyncer) refreshTopologyInfo() error {
 	if !s.serverInfoPublished {
 		return s.storeServerAndTopologyInfo()
 	}
+	if s.dashboardAuth.rotationDue(time.Now()) {
+		if err := s.storeServerAndTopologyInfo(); err != nil {
+			// Rotation failure must not prevent refreshing the existing liveness
+			// entry. Both the current and possibly published candidate still work.
+			return errors.Join(err, s.storeTopologyInfo())
+		}
+		return nil
+	}
 	return s.storeTopologyInfo()
 }
 
@@ -134,7 +135,13 @@ func (s *TopologySyncer) storeServerAndTopologyInfo() error {
 
 	cfg := config.GetGlobalConfig()
 	infoKey := fmt.Sprintf("%s/%s/info", topologyPrefix, cfg.AdvertiseAddress)
-	infoBuf, err := json.Marshal(s.serverInfo)
+	token, err := s.dashboardAuth.tokenForPublication(time.Now())
+	if err != nil {
+		return fmt.Errorf("rotate dashboard authentication token: %w", err)
+	}
+	info := *s.serverInfo
+	info.DashboardAuth = &DashboardAuthInfo{Scheme: dashboardAuthScheme, Token: token}
+	infoBuf, err := json.Marshal(&info)
 	if err != nil {
 		return err
 	}
@@ -152,6 +159,7 @@ func (s *TopologySyncer) storeServerAndTopologyInfo() error {
 	if err != nil {
 		return err
 	}
+	s.dashboardAuth.published(token, time.Now())
 	s.serverInfoPublished = true
 	return nil
 }
@@ -282,9 +290,8 @@ func isContextDone(ctx context.Context) bool {
 	return false
 }
 
-// ServerInfo is server static information.
-// It will not be updated when server running.
-// So please only put static information in ServerInfo struct.
+// ServerInfo contains static server metadata and the current Dashboard credential.
+// The credential is filled into a publication snapshot when it rotates.
 type ServerInfo struct {
 	GitHash        string             `json:"git_hash"`
 	IP             string             `json:"ip"`
@@ -298,16 +305,12 @@ type DashboardAuthInfo struct {
 	Token  string `json:"token"`
 }
 
-func getServerInfo(dashboardAuthToken string) *ServerInfo {
+func getServerInfo() *ServerInfo {
 	info := &ServerInfo{
 		GitHash:        printer.NGMGitHash,
 		IP:             "",
 		Port:           0,
 		StartTimestamp: time.Now().Unix(),
-		DashboardAuth: &DashboardAuthInfo{
-			Scheme: dashboardAuthScheme,
-			Token:  dashboardAuthToken,
-		},
 	}
 	cfg := config.GetGlobalConfig()
 	host, port, err := net.SplitHostPort(cfg.AdvertiseAddress)

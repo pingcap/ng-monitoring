@@ -130,6 +130,14 @@ $ bin/ng-monitoring-server --config config/config.toml.example
 $ pkill -SIGHUP ng-monitoring-server
 ```
 
+## Dashboard Authentication Token
+
+The Dashboard bearer token rotates automatically every 24 hours after successful
+topology publication, with a five-minute overlap for the previous token. See the
+[rotation and emergency revocation procedure](docs/security/dashboard-token-rotation.md)
+for publication-failure behavior and restart verification. Reloading configuration
+does not revoke the current token.
+
 <!-- VERSION_PLACEHOLDER: v8.1.0-alpha -->
 
 <!-- VERSION_PLACEHOLDER: v8.2.0-alpha -->

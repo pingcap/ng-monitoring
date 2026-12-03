@@ -1,6 +1,8 @@
 package topology
 
 import (
+	"time"
+
 	"github.com/pingcap/ng-monitoring/component/domain"
 )
 
@@ -25,10 +27,15 @@ func Init(do *domain.Domain) error {
 }
 
 func GetDashboardAuthToken() string {
-	if syncer == nil || syncer.serverInfo == nil || syncer.serverInfo.DashboardAuth == nil {
+	if syncer == nil || syncer.dashboardAuth == nil {
 		return ""
 	}
-	return syncer.serverInfo.DashboardAuth.Token
+	return syncer.dashboardAuth.currentToken()
+}
+
+// ValidateDashboardAuthToken checks the live credential set, including rotation grace.
+func ValidateDashboardAuthToken(token string) bool {
+	return syncer != nil && syncer.dashboardAuth != nil && syncer.dashboardAuth.valid(token, time.Now())
 }
 
 func InitForTest(comps []Component) {
