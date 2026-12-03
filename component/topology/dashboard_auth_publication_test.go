@@ -24,7 +24,10 @@ func TestDashboardAuthTopologyPublication(t *testing.T) {
 	cfg := config.GetDefaultConfig()
 	cfg.AdvertiseAddress = "10.0.1.9:12020"
 	config.StoreGlobalConfig(cfg)
-	do := domain.NewDomainForTest(nil, client)
+	// Domain.Close owns its client; the cluster closes RandClient separately.
+	domainClient, err := integration.NewClientV3(cluster.Members[0])
+	require.NoError(t, err)
+	do := domain.NewDomainForTest(nil, domainClient)
 	defer do.Close()
 	s, err := NewTopologySyncer(do)
 	require.NoError(t, err)
