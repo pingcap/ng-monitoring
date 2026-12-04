@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -41,7 +42,7 @@ func TestTSDBSearchMaxQueryDuration(t *testing.T) {
 	require.NoError(t, (&TSDB{}).valid())
 
 	// Valid duration decodes from TOML and passes validation.
-	cfgFileName := "test-tsdb-cfg.toml"
+	cfgFileName := filepath.Join(t.TempDir(), "config.toml")
 	cfgData := `
 [tsdb]
 search-max-query-duration = "5m"`
@@ -65,7 +66,7 @@ func TestTSDBSearchMaxQueueDuration(t *testing.T) {
 	require.NoError(t, (&TSDB{}).valid())
 
 	// Valid duration decodes from TOML and passes validation.
-	cfgFileName := "test-tsdb-queue-cfg.toml"
+	cfgFileName := filepath.Join(t.TempDir(), "config.toml")
 	cfgData := `
 [tsdb]
 search-max-queue-duration = "20s"`

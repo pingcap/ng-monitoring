@@ -14,15 +14,16 @@ import (
 func TestSetVMFlagsSearchMaxQueryDuration(t *testing.T) {
 	f := flag.Lookup("search.maxQueryDuration")
 	require.NotNil(t, f, "VictoriaMetrics must register search.maxQueryDuration")
-	// Reset any value a previous -count iteration left on the shared flag.
-	require.NoError(t, flag.Set("search.maxQueryDuration", "30s"))
-	defaultValue := f.Value.String()
-	require.Equal(t, "30s", defaultValue)
+	require.Equal(t, "30s", f.DefValue, "VictoriaMetrics registered default changed; update the documented default")
 
-	// Unset preserves the VictoriaMetrics default.
+	// Unset preserves the incoming flag value, whatever a previous -count
+	// iteration or a parent command line left there.
+	incoming := f.Value.String()
+	t.Cleanup(func() { require.NoError(t, flag.Set("search.maxQueryDuration", incoming)) })
+
 	cfg := &config.Config{}
 	setVMFlags(cfg)
-	require.Equal(t, defaultValue, flag.Lookup("search.maxQueryDuration").Value.String())
+	require.Equal(t, incoming, flag.Lookup("search.maxQueryDuration").Value.String())
 
 	// A configured value is applied to the VM flag.
 	cfg.TSDB.SearchMaxQueryDuration = "5m"
@@ -33,14 +34,15 @@ func TestSetVMFlagsSearchMaxQueryDuration(t *testing.T) {
 func TestSetVMFlagsSearchMaxQueueDuration(t *testing.T) {
 	f := flag.Lookup("search.maxQueueDuration")
 	require.NotNil(t, f, "VictoriaMetrics must register search.maxQueueDuration")
+	require.Equal(t, "10s", f.DefValue, "VictoriaMetrics registered default changed; update the documented default")
 
-	// Reset any value an earlier test left on the shared flag.
-	require.NoError(t, flag.Set("search.maxQueueDuration", "10s"))
+	// Unset preserves the incoming flag value.
+	incoming := f.Value.String()
+	t.Cleanup(func() { require.NoError(t, flag.Set("search.maxQueueDuration", incoming)) })
 
-	// Unset preserves the VictoriaMetrics default.
 	cfg := &config.Config{}
 	setVMFlags(cfg)
-	require.Equal(t, "10s", flag.Lookup("search.maxQueueDuration").Value.String())
+	require.Equal(t, incoming, flag.Lookup("search.maxQueueDuration").Value.String())
 
 	// A configured value is applied to the VM flag. The Top SQL summary queue
 	// reads the same flag.CommandLine entry; its lookup is covered by the
