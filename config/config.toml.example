@@ -79,6 +79,12 @@ search-max-unique-timeseries = 300000
 # VictoriaMetrics(tsdb). It maps to VictoriaMetrics' `-search.maxQueryDuration` flag. Accepts a Go
 # duration string (e.g. "5m"). When unset, the VictoriaMetrics default of 30s is used.
 # search-max-query-duration = "5m"
+# `search-max-queue-duration` is the maximum time a query waits in the queue when the maximum number
+# of concurrent queries is reached. It maps to VictoriaMetrics' `-search.maxQueueDuration` flag, and
+# the Top SQL summary queue applies the same limit, capped by `search-max-query-duration` when
+# smaller. Accepts a Go duration string (e.g. "20s"). When unset, the VictoriaMetrics default of
+# 10s is used. "0s" makes queued queries fail immediately.
+# search-max-queue-duration = "20s"
 
 [docdb]
 lsm-only = false

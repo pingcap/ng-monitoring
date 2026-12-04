@@ -59,6 +59,33 @@ search-max-query-duration = "5m"`
 	require.Error(t, (&TSDB{SearchMaxQueryDuration: "-1m"}).valid())
 }
 
+func TestTSDBSearchMaxQueueDuration(t *testing.T) {
+	// Unset preserves the empty default, so the VictoriaMetrics default (10s) is kept.
+	require.Equal(t, "", GetDefaultConfig().TSDB.SearchMaxQueueDuration)
+	require.NoError(t, (&TSDB{}).valid())
+
+	// Valid duration decodes from TOML and passes validation.
+	cfgFileName := "test-tsdb-queue-cfg.toml"
+	cfgData := `
+[tsdb]
+search-max-queue-duration = "20s"`
+	require.NoError(t, os.WriteFile(cfgFileName, []byte(cfgData), 0666))
+	defer os.Remove(cfgFileName)
+
+	var config Config
+	require.NoError(t, config.Load(cfgFileName))
+	require.Equal(t, "20s", config.TSDB.SearchMaxQueueDuration)
+	require.NoError(t, config.TSDB.valid())
+
+	// Zero is allowed: queued queries then fail immediately, mirroring the
+	// VictoriaMetrics queue semantics.
+	require.NoError(t, (&TSDB{SearchMaxQueueDuration: "0s"}).valid())
+
+	// Invalid and negative values are rejected.
+	require.Error(t, (&TSDB{SearchMaxQueueDuration: "5minutes"}).valid())
+	require.Error(t, (&TSDB{SearchMaxQueueDuration: "-1m"}).valid())
+}
+
 func TestContinueProfilingConfig(t *testing.T) {
 	cfg := ContinueProfilingConfig{}
 	require.False(t, cfg.Valid())

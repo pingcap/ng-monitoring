@@ -27,3 +27,23 @@ func TestSetVMFlagsSearchMaxQueryDuration(t *testing.T) {
 	setVMFlags(cfg)
 	require.Equal(t, "5m0s", flag.Lookup("search.maxQueryDuration").Value.String())
 }
+
+func TestSetVMFlagsSearchMaxQueueDuration(t *testing.T) {
+	f := flag.Lookup("search.maxQueueDuration")
+	require.NotNil(t, f, "VictoriaMetrics must register search.maxQueueDuration")
+
+	// Reset any value an earlier test left on the shared flag.
+	require.NoError(t, flag.Set("search.maxQueueDuration", "10s"))
+
+	// Unset preserves the VictoriaMetrics default.
+	cfg := &config.Config{}
+	setVMFlags(cfg)
+	require.Equal(t, "10s", flag.Lookup("search.maxQueueDuration").Value.String())
+
+	// A configured value is applied to the VM flag. The Top SQL summary queue
+	// reads the same flag.CommandLine entry; its lookup is covered by the
+	// query package tests.
+	cfg.TSDB.SearchMaxQueueDuration = "2s"
+	setVMFlags(cfg)
+	require.Equal(t, "2s", flag.Lookup("search.maxQueueDuration").Value.String())
+}

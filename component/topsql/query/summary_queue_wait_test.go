@@ -4,11 +4,33 @@ import (
 	"context"
 	"flag"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	// Registers the search.maxQueueDuration flag so the production lookup
+	// below can be verified against flag.CommandLine.
+	_ "github.com/VictoriaMetrics/VictoriaMetrics/app/vmselect"
 )
+
+// TestSummaryQueueWaitTimeoutReadsCommandLine checks the production read
+// path: the wait bound is the value configured on flag.CommandLine, which the
+// [tsdb] configuration sets for both the VM queue and this lookup. A fresh
+// OnceValue decouples the test from earlier tests that may already have
+// cached the shared variable.
+func TestSummaryQueueWaitTimeoutReadsCommandLine(t *testing.T) {
+	prev := summaryQueueWaitTimeout
+	summaryQueueWaitTimeout = sync.OnceValue(func() time.Duration {
+		return newSummaryQueueWaitTimeout(flag.CommandLine)
+	})
+	t.Cleanup(func() { summaryQueueWaitTimeout = prev })
+
+	require.NoError(t, flag.Set("search.maxQueueDuration", "7s"))
+	t.Cleanup(func() { _ = flag.Set("search.maxQueueDuration", "10s") })
+	require.Equal(t, 7*time.Second, summaryQueueWaitTimeout())
+}
 
 func overrideQueueWaitTimeout(t *testing.T, d time.Duration) {
 	prev := summaryQueueWaitTimeout
