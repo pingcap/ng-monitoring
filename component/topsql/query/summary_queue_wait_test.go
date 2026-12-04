@@ -128,7 +128,10 @@ func TestRunBoundedTasksQueueWaitTimeout(t *testing.T) {
 		t.Cleanup(func() { summaryQueueTimer = prevTimer })
 
 		for i := 0; i < 50; i++ {
-			ctx, cancel := context.WithCancel(context.Background())
+			// The 5s deadline is a backstop for a regressed queue branch that
+			// never arms the timer or runs the factory: without it, the call
+			// below blocks on the slot channel until the package timeout.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			summaryQueueTimer = func(time.Duration) *time.Timer {
 				timer := time.NewTimer(0)
 				time.Sleep(2 * time.Millisecond) // let the runtime deliver the zero firing
@@ -138,6 +141,7 @@ func TestRunBoundedTasksQueueWaitTimeout(t *testing.T) {
 			err := runBoundedTasks(ctx, slots, 1, []func(context.Context) error{func(context.Context) error {
 				return nil
 			}})
+			cancel()
 			require.ErrorIs(t, err, context.Canceled)
 		}
 		<-slots
