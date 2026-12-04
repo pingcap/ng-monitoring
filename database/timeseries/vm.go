@@ -59,6 +59,7 @@ func Init(cfg *config.Config) {
 	if cfg.TSDB.CacheSizeStorageTSID != "" {
 		_ = flag.Set("storage.cacheSizeStorageTSID", cfg.TSDB.CacheSizeStorageTSID)
 	}
+<<<<<<< HEAD
 
 	// Some components in VictoriaMetrics want parsed arguments, i.e. assert `flag.Parsed()`. Make them happy.
 	_ = flag.CommandLine.Parse(nil)
@@ -69,6 +70,14 @@ func Init(cfg *config.Config) {
 	vminsert.Init()
 
 	logger.Infof("started VictoriaMetrics in %.3f seconds", time.Since(startTime).Seconds())
+=======
+	if cfg.TSDB.SearchMaxQueryDuration != "" {
+		_ = flag.Set("search.maxQueryDuration", cfg.TSDB.SearchMaxQueryDuration)
+	}
+	if cfg.TSDB.SearchMaxQueueDuration != "" {
+		_ = flag.Set("search.maxQueueDuration", cfg.TSDB.SearchMaxQueueDuration)
+	}
+>>>>>>> 0493b05 (topsql: bound summary queue wait with VM's queue timeout (#418))
 }
 
 func Stop() {
