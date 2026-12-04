@@ -87,7 +87,9 @@ func TestRunBoundedTasksQueueWaitTimeout(t *testing.T) {
 		// retried as one, nor treated as a scan limit.
 		require.False(t, summaryVMContention(err))
 		require.False(t, summaryScanLimit(err))
-		<-slots
+		// Nonblocking ownership assertion: a regressed release would fail
+		// here immediately instead of blocking until the package timeout.
+		require.Len(t, slots, 1)
 	})
 
 	t.Run("queued request proceeds once a slot frees in time", func(t *testing.T) {
@@ -144,7 +146,9 @@ func TestRunBoundedTasksQueueWaitTimeout(t *testing.T) {
 			cancel()
 			require.ErrorIs(t, err, context.Canceled)
 		}
-		<-slots
+		// Nonblocking ownership assertion: a regressed release would fail
+		// here immediately instead of blocking until the package timeout.
+		require.Len(t, slots, 1)
 	})
 
 	t.Run("caller cancellation wins over the queue wait", func(t *testing.T) {
@@ -161,7 +165,9 @@ func TestRunBoundedTasksQueueWaitTimeout(t *testing.T) {
 			return nil
 		}})
 		require.ErrorIs(t, err, context.Canceled)
-		<-slots
+		// Nonblocking ownership assertion: a regressed release would fail
+		// here immediately instead of blocking until the package timeout.
+		require.Len(t, slots, 1)
 	})
 }
 
