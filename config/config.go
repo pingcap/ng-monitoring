@@ -465,6 +465,7 @@ type TSDB struct {
 	CacheSizeMetricNamesStats        string  `toml:"cache-size-metric-names-stats" json:"cache_size_metric_names_stats"`
 	CacheSizeStorageTSID             string  `toml:"cache-size-storage-tsid" json:"cache_size_storage_tsid"`
 	SearchMaxQueryDuration           string  `toml:"search-max-query-duration" json:"search_max_query_duration"`
+	SearchMaxQueueDuration           string  `toml:"search-max-queue-duration" json:"search_max_queue_duration"`
 }
 
 func (t *TSDB) valid() error {
@@ -475,6 +476,15 @@ func (t *TSDB) valid() error {
 		}
 		if d <= 0 {
 			return fmt.Errorf("tsdb search-max-query-duration should be greater than 0, got %q", t.SearchMaxQueryDuration)
+		}
+	}
+	if t.SearchMaxQueueDuration != "" {
+		d, err := time.ParseDuration(t.SearchMaxQueueDuration)
+		if err != nil {
+			return fmt.Errorf("tsdb search-max-queue-duration %q is invalid, err: %v", t.SearchMaxQueueDuration, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("tsdb search-max-queue-duration should not be negative, got %q", t.SearchMaxQueueDuration)
 		}
 	}
 	return nil

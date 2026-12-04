@@ -88,6 +88,9 @@ func setVMFlags(cfg *config.Config) {
 	if cfg.TSDB.SearchMaxQueryDuration != "" {
 		_ = flag.Set("search.maxQueryDuration", cfg.TSDB.SearchMaxQueryDuration)
 	}
+	if cfg.TSDB.SearchMaxQueueDuration != "" {
+		_ = flag.Set("search.maxQueueDuration", cfg.TSDB.SearchMaxQueueDuration)
+	}
 }
 
 func Stop() {
