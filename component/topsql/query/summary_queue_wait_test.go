@@ -2,6 +2,7 @@ package query
 
 import (
 	"context"
+	"flag"
 	"net/http"
 	"testing"
 	"time"
@@ -15,6 +16,44 @@ func overrideQueueWaitTimeout(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { summaryQueueWaitTimeout = prev })
 }
 
+// rawFlagValue simulates a registered flag whose Value.String returns an
+// arbitrary stored text, including text that time.ParseDuration rejects — the
+// defensive branch newSummaryQueueWaitTimeout guards against.
+type rawFlagValue string
+
+func (v rawFlagValue) String() string     { return string(v) }
+func (v rawFlagValue) Set(s string) error { return nil }
+
+func TestNewSummaryQueueWaitTimeout(t *testing.T) {
+	newFlags := func(values map[string]string) *flag.FlagSet {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		for name, v := range values {
+			fs.Var(rawFlagValue(v), name, "")
+		}
+		return fs
+	}
+	cases := []struct {
+		name  string
+		flags map[string]string
+		want  time.Duration
+	}{
+		{"absent vm flags fall back to 10s", nil, 10 * time.Second},
+		{"queue duration used as-is", map[string]string{"search.maxQueueDuration": "3s"}, 3 * time.Second},
+		{"zero queue duration fails fast like vm", map[string]string{"search.maxQueueDuration": "0s"}, 0},
+		{"garbage queue duration falls back", map[string]string{"search.maxQueueDuration": "bogus"}, 10 * time.Second},
+		{"negative queue duration falls back", map[string]string{"search.maxQueueDuration": "-5s"}, 10 * time.Second},
+		{"lower query duration caps the wait", map[string]string{"search.maxQueueDuration": "10s", "search.maxQueryDuration": "1s"}, 1 * time.Second},
+		{"larger query duration keeps queue duration", map[string]string{"search.maxQueueDuration": "10s", "search.maxQueryDuration": "30s"}, 10 * time.Second},
+		{"garbage query duration is ignored", map[string]string{"search.maxQueueDuration": "10s", "search.maxQueryDuration": "bogus"}, 10 * time.Second},
+		{"negative query duration is ignored", map[string]string{"search.maxQueueDuration": "10s", "search.maxQueryDuration": "-1s"}, 10 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, newSummaryQueueWaitTimeout(newFlags(tc.flags)))
+		})
+	}
+}
+
 func TestRunBoundedTasksQueueWaitTimeout(t *testing.T) {
 	occupy := func() chan struct{} {
 		slots := make(chan struct{}, 1)
@@ -25,10 +64,15 @@ func TestRunBoundedTasksQueueWaitTimeout(t *testing.T) {
 	t.Run("times out while every slot is busy", func(t *testing.T) {
 		slots := occupy()
 		overrideQueueWaitTimeout(t, 30*time.Millisecond)
+		// The caller deadline is only a backstop: on the fixed code the queue
+		// wait timeout fires first, on the pre-fix code this call fails at the
+		// deadline instead of hanging forever.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 
 		ran := make(chan struct{})
 		begin := time.Now()
-		err := runBoundedTasks(context.Background(), slots, 1, []func(context.Context) error{func(context.Context) error {
+		err := runBoundedTasks(ctx, slots, 1, []func(context.Context) error{func(context.Context) error {
 			close(ran)
 			return nil
 		}})
@@ -49,13 +93,15 @@ func TestRunBoundedTasksQueueWaitTimeout(t *testing.T) {
 	t.Run("queued request proceeds once a slot frees in time", func(t *testing.T) {
 		slots := occupy()
 		overrideQueueWaitTimeout(t, 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		go func() {
 			time.Sleep(20 * time.Millisecond)
 			<-slots
 		}()
 
 		ran := make(chan struct{})
-		err := runBoundedTasks(context.Background(), slots, 1, []func(context.Context) error{func(context.Context) error {
+		err := runBoundedTasks(ctx, slots, 1, []func(context.Context) error{func(context.Context) error {
 			close(ran)
 			return nil
 		}})
@@ -72,7 +118,8 @@ func TestRunBoundedTasksQueueWaitTimeout(t *testing.T) {
 	t.Run("caller cancellation wins over the queue wait", func(t *testing.T) {
 		slots := occupy()
 		overrideQueueWaitTimeout(t, 10*time.Second)
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		go func() {
 			time.Sleep(20 * time.Millisecond)
 			cancel()
@@ -88,26 +135,21 @@ func TestRunBoundedTasksQueueWaitTimeout(t *testing.T) {
 
 // TestSummaryQueueWaitTimeoutSurfaces checks the end-to-end path: a Summary
 // request queued behind occupied slots fails fast with the timeout message
-// instead of waiting for a caller deadline that does not exist.
+// instead of waiting for a caller deadline that does not exist. The caller
+// deadline is a backstop that fails promptly on pre-fix code.
 func TestSummaryQueueWaitTimeoutSurfaces(t *testing.T) {
 	overrideQueueWaitTimeout(t, 30*time.Millisecond)
 
-	var items []SummaryItem
-	done := make(chan error, 1)
-	go func() {
-		dq := newSummaryQueryFixture(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte(`{"status":"success","data":{"result":[]}}`))
-		}, summaryTestMetaDB{})
-		// Occupy both fixture slots so Summary must queue behind them.
-		dq.summarySlots <- struct{}{}
-		dq.summarySlots <- struct{}{}
-		done <- dq.Summary(context.Background(), 100, 100, 6, 5, "instance", "tikv", &items, OrderByCPU)
-	}()
+	dq := newSummaryQueryFixture(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"success","data":{"result":[]}}`))
+	}, summaryTestMetaDB{})
+	// Occupy both fixture slots so Summary must queue behind them.
+	dq.summarySlots <- struct{}{}
+	dq.summarySlots <- struct{}{}
 
-	select {
-	case err := <-done:
-		require.ErrorContains(t, err, "queue wait timeout")
-	case <-time.After(5 * time.Second):
-		t.Fatal("Summary waited for a slot instead of failing with the queue wait timeout")
-	}
+	var items []SummaryItem
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := dq.Summary(ctx, 100, 100, 6, 5, "instance", "tikv", &items, OrderByCPU)
+	require.ErrorContains(t, err, "queue wait timeout")
 }
