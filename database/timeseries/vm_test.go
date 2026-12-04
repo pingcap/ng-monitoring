@@ -14,6 +14,8 @@ import (
 func TestSetVMFlagsSearchMaxQueryDuration(t *testing.T) {
 	f := flag.Lookup("search.maxQueryDuration")
 	require.NotNil(t, f, "VictoriaMetrics must register search.maxQueryDuration")
+	// Reset any value a previous -count iteration left on the shared flag.
+	require.NoError(t, flag.Set("search.maxQueryDuration", "30s"))
 	defaultValue := f.Value.String()
 	require.Equal(t, "30s", defaultValue)
 

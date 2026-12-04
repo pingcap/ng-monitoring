@@ -4,7 +4,8 @@ import (
 	"context"
 	"flag"
 	"net/http"
-	"sync"
+	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -16,20 +17,25 @@ import (
 )
 
 // TestSummaryQueueWaitTimeoutReadsCommandLine checks the production read
-// path: the wait bound is the value configured on flag.CommandLine, which the
-// [tsdb] configuration sets for both the VM queue and this lookup. A fresh
-// OnceValue decouples the test from earlier tests that may already have
-// cached the shared variable.
+// path end to end: the wait bound is the value configured on
+// flag.CommandLine, which the [tsdb] configuration sets for both the VM
+// queue and this lookup. The assertion runs in a re-executed test process so
+// the production OnceValue is uncached and both VM flags are controlled from
+// the command line; a reader that ignored the flags would fail here.
 func TestSummaryQueueWaitTimeoutReadsCommandLine(t *testing.T) {
-	prev := summaryQueueWaitTimeout
-	summaryQueueWaitTimeout = sync.OnceValue(func() time.Duration {
-		return newSummaryQueueWaitTimeout(flag.CommandLine)
-	})
-	t.Cleanup(func() { summaryQueueWaitTimeout = prev })
-
-	require.NoError(t, flag.Set("search.maxQueueDuration", "7s"))
-	t.Cleanup(func() { _ = flag.Set("search.maxQueueDuration", "10s") })
-	require.Equal(t, 7*time.Second, summaryQueueWaitTimeout())
+	if os.Getenv("summaryQueueWaitHelper") == "1" {
+		// Queue 7s < query 30s: the untouched production reader must observe
+		// the 7s command-line value.
+		require.Equal(t, 7*time.Second, summaryQueueWaitTimeout())
+		return
+	}
+	cmd := exec.Command(os.Args[0],
+		"-test.run=^TestSummaryQueueWaitTimeoutReadsCommandLine$",
+		"-search.maxQueueDuration=7s",
+		"-search.maxQueryDuration=30s")
+	cmd.Env = append(os.Environ(), "summaryQueueWaitHelper=1")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "helper process failed:\n%s", out)
 }
 
 func overrideQueueWaitTimeout(t *testing.T, d time.Duration) {
