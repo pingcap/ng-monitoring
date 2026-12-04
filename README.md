@@ -71,7 +71,11 @@ For `top > 0`, Summary ranks SQL digests by cumulative usage of the selected met
 in the embedded VictoriaMetrics engine, then fetches the selected SQL/plan curves
 and an Other aggregate. Primary curves are read before auxiliary metrics. Independent reads
 within each stage share half of VM’s configured `search.maxConcurrentRequests` across requests, rounded down
-and bounded to one through six slots.
+and bounded to one through six slots. A request
+that finds every slot busy waits for its first slot at most as long as VM's own admission
+wait — min(`search.maxQueryDuration`, `search.maxQueueDuration`), both settable through the
+`[tsdb]` configuration section — then fails with a queue wait timeout instead of piling up
+without limit when no caller deadline exists.
 After contention for VM memory or query slots, unfinished reads retry once serially
 within the caller's budget. Different table series for the same SQL/plan are summed.
 Network and logical IO summaries count a missing input/output or read/write side

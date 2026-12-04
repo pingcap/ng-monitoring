@@ -233,6 +233,36 @@ var sharedSummarySlots = sync.OnceValue(func() chan struct{} {
 	return newSummarySlots(flag.CommandLine)
 })
 
+// summaryQueueWaitTimeout bounds how long a request waits for its first
+// summary slot once every slot is busy. It mirrors VM's own admission wait —
+// min(search.maxQueryDuration, search.maxQueueDuration) — so both queues share
+// one limit, and a caller that set no deadline cannot pile up here without
+// bound. There is deliberately no separate option for it.
+var summaryQueueWaitTimeout = sync.OnceValue(func() time.Duration {
+	return newSummaryQueueWaitTimeout(flag.CommandLine)
+})
+
+func newSummaryQueueWaitTimeout(flags *flag.FlagSet) time.Duration {
+	const fallback = 10 * time.Second
+	wait := fallback
+	if f := flags.Lookup("search.maxQueueDuration"); f != nil {
+		if d, err := time.ParseDuration(f.Value.String()); err == nil && d >= 0 {
+			wait = d
+		}
+	}
+	// VM caps its admission wait at the request's query duration, so a
+	// lowered -search.maxQueryDuration must shorten this wait as well.
+	if f := flags.Lookup("search.maxQueryDuration"); f != nil {
+		if d, err := time.ParseDuration(f.Value.String()); err == nil && d >= 0 && d < wait {
+			wait = d
+		}
+	}
+	return wait
+}
+
+// summaryQueueTimer is a seam for tests to arm an already-fired timer.
+var summaryQueueTimer = time.NewTimer
+
 func newSummarySlots(flags *flag.FlagSet) chan struct{} {
 	limit := 1
 	if f := flags.Lookup("search.maxConcurrentRequests"); f != nil {
@@ -272,8 +302,31 @@ func runBoundedTasks(ctx context.Context, summarySlots chan struct{}, limit int,
 	case <-ctx.Done():
 		return ctx.Err()
 	case summarySlots <- struct{}{}:
-		defer func() { <-summarySlots }()
+	default:
+		// Every slot is busy. Bound the NGM-side queue wait by the same
+		// admission wait VM applies to its own request queue: without
+		// this, a request whose caller set no deadline waits here
+		// indefinitely and the queue only drains when clients or proxies
+		// give up first. The timer exists only while this request is
+		// actually queued.
+		wait := summaryQueueWaitTimeout()
+		timer := summaryQueueTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+			// Prefer the caller's error when cancellation races the timer:
+			// select gives neither ready case priority.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return fmt.Errorf("topsql summary query queue wait timeout after %s; the summary query slots are all busy", wait)
+		case summarySlots <- struct{}{}:
+			timer.Stop()
+		}
 	}
+	defer func() { <-summarySlots }()
 	workers := 1
 reserve:
 	for workers < min(limit, len(tasks)) {
