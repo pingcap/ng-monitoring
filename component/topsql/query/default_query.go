@@ -223,6 +223,23 @@ var sharedSummarySlots = sync.OnceValue(func() chan struct{} {
 	return newSummarySlots(flag.CommandLine)
 })
 
+// summaryQueueWaitTimeout bounds how long a request waits for its first
+// summary slot once every slot is busy. It reuses VM's own queue duration so
+// both queues share one limit, and a caller that set no deadline cannot pile
+// up here without bound. There is deliberately no separate option for it.
+var summaryQueueWaitTimeout = sync.OnceValue(func() time.Duration {
+	const fallback = 10 * time.Second
+	f := flag.CommandLine.Lookup("search.maxQueueDuration")
+	if f == nil {
+		return fallback
+	}
+	d, err := time.ParseDuration(f.Value.String())
+	if err != nil || d <= 0 {
+		return fallback
+	}
+	return d
+})
+
 func newSummarySlots(flags *flag.FlagSet) chan struct{} {
 	limit := 1
 	if f := flags.Lookup("search.maxConcurrentRequests"); f != nil {
@@ -262,8 +279,25 @@ func runBoundedTasks(ctx context.Context, summarySlots chan struct{}, limit int,
 	case <-ctx.Done():
 		return ctx.Err()
 	case summarySlots <- struct{}{}:
-		defer func() { <-summarySlots }()
+	default:
+		// Every slot is busy. Bound the NGM-side queue wait by the same
+		// duration VM applies to its own request queue: without this, a
+		// request whose caller set no deadline waits here indefinitely and
+		// the queue only drains when clients or proxies give up first.
+		// The timer exists only while this request is actually queued.
+		wait := summaryQueueWaitTimeout()
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+			return fmt.Errorf("topsql summary query queue wait timeout after %s; the summary query slots are all busy", wait)
+		case summarySlots <- struct{}{}:
+			timer.Stop()
+		}
 	}
+	defer func() { <-summarySlots }()
 	workers := 1
 reserve:
 	for workers < min(limit, len(tasks)) {
