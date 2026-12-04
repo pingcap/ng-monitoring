@@ -250,6 +250,9 @@ func newSummaryQueueWaitTimeout(flags *flag.FlagSet) time.Duration {
 	return wait
 }
 
+// summaryQueueTimer is a seam for tests to arm an already-fired timer.
+var summaryQueueTimer = time.NewTimer
+
 func newSummarySlots(flags *flag.FlagSet) chan struct{} {
 	limit := 1
 	if f := flags.Lookup("search.maxConcurrentRequests"); f != nil {
@@ -297,12 +300,17 @@ func runBoundedTasks(ctx context.Context, summarySlots chan struct{}, limit int,
 		// give up first. The timer exists only while this request is
 		// actually queued.
 		wait := summaryQueueWaitTimeout()
-		timer := time.NewTimer(wait)
+		timer := summaryQueueTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
 		case <-timer.C:
+			// Prefer the caller's error when cancellation races the timer:
+			// select gives neither ready case priority.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			return fmt.Errorf("topsql summary query queue wait timeout after %s; the summary query slots are all busy", wait)
 		case summarySlots <- struct{}{}:
 			timer.Stop()

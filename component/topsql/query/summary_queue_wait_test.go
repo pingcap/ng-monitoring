@@ -115,6 +115,34 @@ func TestRunBoundedTasksQueueWaitTimeout(t *testing.T) {
 		require.Empty(t, slots)
 	})
 
+	t.Run("cancelled caller wins even when the timer already fired", func(t *testing.T) {
+		slots := occupy()
+		// Each iteration reaches the queue select with both signals ready:
+		// the injected timer has already delivered its firing, and the factory
+		// cancels that iteration's caller while the timer is being armed (the
+		// only window between taking the queue branch and entering the
+		// select). select gives neither ready case priority, so without the
+		// ctx re-check the caller's cancellation is attributed to the queue
+		// timeout about half the time.
+		prevTimer := summaryQueueTimer
+		t.Cleanup(func() { summaryQueueTimer = prevTimer })
+
+		for i := 0; i < 50; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			summaryQueueTimer = func(time.Duration) *time.Timer {
+				timer := time.NewTimer(0)
+				time.Sleep(2 * time.Millisecond) // let the runtime deliver the zero firing
+				cancel()
+				return timer
+			}
+			err := runBoundedTasks(ctx, slots, 1, []func(context.Context) error{func(context.Context) error {
+				return nil
+			}})
+			require.ErrorIs(t, err, context.Canceled)
+		}
+		<-slots
+	})
+
 	t.Run("caller cancellation wins over the queue wait", func(t *testing.T) {
 		slots := occupy()
 		overrideQueueWaitTimeout(t, 10*time.Second)
