@@ -30,13 +30,24 @@ func (s *ProfileStorage) doGCLoop() {
 }
 
 func (s *ProfileStorage) runGC() {
+	if config.HasInvalidPersistedContinueProfiling() {
+		log.Warn("skip conprof gc because persisted continuous_profiling config is invalid")
+		return
+	}
+	cfg := config.GetGlobalConfig()
+	if !cfg.ContinueProfiling.ValidDataRetention() {
+		log.Warn("skip conprof gc due to invalid data_retention_seconds",
+			zap.Int("data-retention-seconds", cfg.ContinueProfiling.DataRetentionSeconds))
+		return
+	}
+
 	start := time.Now()
 	allTargets, allInfos, err := s.loadAllTargetsFromTable()
 	if err != nil {
 		log.Info("gc load all target info from meta table failed", zap.Error(err))
 		return
 	}
-	safePointTs := s.getLastSafePointTs()
+	safePointTs := safePointTsFromRetention(cfg.ContinueProfiling.DataRetentionSeconds)
 	for i, target := range allTargets {
 		info := allInfos[i]
 		err := s.db.ConprofDeleteProfileDataBeforeTs(s.ctx, info.ID, safePointTs)
@@ -74,8 +85,7 @@ func (s *ProfileStorage) loadAllTargetsFromTable() ([]meta.ProfileTarget, []meta
 	return targets, infos, nil
 }
 
-func (s *ProfileStorage) getLastSafePointTs() int64 {
-	cfg := config.GetGlobalConfig()
-	safePoint := time.Now().Add(time.Duration(-cfg.ContinueProfiling.DataRetentionSeconds) * time.Second)
+func safePointTsFromRetention(retentionSeconds int) int64 {
+	safePoint := time.Now().Add(-time.Duration(retentionSeconds) * time.Second)
 	return safePoint.Unix()
 }

@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"math"
 	"math/rand"
 	"os"
 	"runtime"
@@ -29,7 +30,7 @@ func TestProfileStorage(t *testing.T) {
 		err := os.RemoveAll(tmpDir)
 		require.NoError(t, err)
 	}()
-	baseTs := time.Now().Unix()
+	baseTs := time.Now().Unix() - 3600
 	for i := 0; i < 2; i++ {
 		testProfileStorage(t, tmpDir, baseTs+int64(i*1000), i > 0)
 	}
@@ -52,10 +53,106 @@ func testProfileStorageGC(t *testing.T, tmpDir string, baseTs int64) {
 	require.True(t, originSize > 0)
 
 	cfg := originalCfg
-	cfg.ContinueProfiling.DataRetentionSeconds = -100000
+	cfg.ContinueProfiling.DataRetentionSeconds = 60
 	config.StoreGlobalConfig(cfg)
 	storage.runGC()
 	require.Equal(t, 0, len(storage.metaCache))
+}
+
+func TestProfileStorageGCSkipsInvalidRetention(t *testing.T) {
+	originalCfg := config.GetGlobalConfig()
+	t.Cleanup(func() {
+		config.StoreGlobalConfig(originalCfg)
+	})
+
+	tmpDir := t.TempDir()
+	db, err := docdb.NewGenjiDBFromGenji(testutil.NewGenjiDB(t, tmpDir))
+	require.NoError(t, err)
+	defer db.Close()
+
+	cfg := originalCfg
+	cfg.ContinueProfiling.DataRetentionSeconds = 10 * 24 * 3600
+	config.StoreGlobalConfig(cfg)
+
+	storage, err := NewProfileStorage(db)
+	require.NoError(t, err)
+
+	pt := meta.ProfileTarget{Kind: "profile", Component: "tidb", Address: "127.0.0.1:10080"}
+	oldTime := time.Now().Add(-4 * 24 * time.Hour)
+	oldTs := oldTime.Unix()
+	profileData := mockProfile()
+	require.NoError(t, storage.AddProfile(pt, oldTime, profileData, nil))
+	_, err = storage.UpdateProfileTargetInfo(pt, oldTs)
+	require.NoError(t, err)
+
+	param := &meta.BasicQueryParam{
+		Begin:   oldTs - 1,
+		End:     oldTs + 1,
+		Limit:   10,
+		Targets: []meta.ProfileTarget{pt},
+	}
+	metaCacheLen := func(st *ProfileStorage) int {
+		st.Lock()
+		defer st.Unlock()
+		return len(st.metaCache)
+	}
+	assertPreserved := func(st *ProfileStorage) {
+		t.Helper()
+		require.Equal(t, 1, metaCacheLen(st))
+		lists, err := st.QueryGroupProfiles(param)
+		require.NoError(t, err)
+		require.Len(t, lists, 1)
+		require.Equal(t, []int64{oldTs}, lists[0].TsList)
+	}
+	assertPreserved(storage)
+
+	invalidRetentions := []int{0, -100000, 15*24*60*60 + 1, math.MaxInt}
+	for _, retention := range invalidRetentions {
+		c := originalCfg
+		c.ContinueProfiling.DataRetentionSeconds = retention
+		config.StoreGlobalConfig(c)
+		storage.runGC()
+		assertPreserved(storage)
+	}
+	storage.Close()
+
+	// Invalid persisted configs (e.g. negative or over-limit retention) must keep the
+	// default config in memory and block startup GC until a valid config is applied.
+	invalidPayloads := []string{
+		`{"enable":true,"profile_seconds":10,"interval_seconds":60,"timeout_seconds":120,"data_retention_seconds":-10}`,
+		`{"enable":true,"profile_seconds":10,"interval_seconds":60,"timeout_seconds":120,"data_retention_seconds":2592000}`,
+	}
+	for _, payload := range invalidPayloads {
+		require.NoError(t, db.SaveConfig(context.Background(), map[string]string{
+			"continuous_profiling": payload,
+		}))
+		config.StoreGlobalConfig(config.GetDefaultConfig())
+		require.NoError(t, config.LoadConfigFromStorage(context.Background(), db))
+		require.True(t, config.HasInvalidPersistedContinueProfiling())
+		require.Equal(t, 3*24*60*60, config.GetGlobalConfig().ContinueProfiling.DataRetentionSeconds)
+
+		st, err := NewProfileStorage(db)
+		require.NoError(t, err)
+		st.runGC()
+		assertPreserved(st)
+		st.Close()
+	}
+
+	// Applying a valid config clears the invalid-persisted block and allows GC to run.
+	validCfg := config.GetDefaultConfig()
+	validCfg.ContinueProfiling.DataRetentionSeconds = 60
+	config.StoreGlobalConfig(validCfg)
+	require.False(t, config.HasInvalidPersistedContinueProfiling())
+
+	storageAfterFix, err := NewProfileStorage(db)
+	require.NoError(t, err)
+	defer storageAfterFix.Close()
+	require.Eventually(t, func() bool {
+		return metaCacheLen(storageAfterFix) == 0
+	}, 3*time.Second, 10*time.Millisecond)
+	lists, err := storageAfterFix.QueryGroupProfiles(param)
+	require.NoError(t, err)
+	require.Empty(t, lists)
 }
 
 func testProfileStorage(t *testing.T, tmpDir string, baseTs int64, cleanCache bool) {
