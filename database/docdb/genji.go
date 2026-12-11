@@ -191,8 +191,8 @@ func (d *genjiDB) WriteSQLMeta(ctx context.Context, meta *tipb.SQLMeta) error {
 }
 
 // queryDigestMeta keeps cancellation outside the Genji transaction. Genji
-// v0.13 holds its database lock across engine.Begin and Rollback, and can
-// leave it locked if Badger returns a context error from either operation.
+// v0.13 holds its database lock across engine.Begin and Rollback. If the
+// Badger adapter returns a context error, Genji can leave the lock held.
 func (d *genjiDB) queryDigestMeta(ctx context.Context, query, digest string) (types.Document, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

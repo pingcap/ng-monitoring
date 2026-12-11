@@ -64,35 +64,46 @@ func TestGC(t *testing.T) {
 type cancelReadEngine struct {
 	engine.Engine
 	beforeBegin, beforeRollback context.CancelFunc
+	readBegins, storeLookups    int
 }
 
 func (e *cancelReadEngine) Begin(ctx context.Context, opts engine.TxOptions) (engine.Transaction, error) {
-	if !opts.Writable && e.beforeBegin != nil {
+	if opts.Writable {
+		return e.Engine.Begin(ctx, opts)
+	}
+	e.readBegins++
+	if e.beforeBegin != nil {
 		e.beforeBegin()
 		e.beforeBegin = nil
 	}
 	tx, err := e.Engine.Begin(ctx, opts)
-	if err == nil && !opts.Writable && e.beforeRollback != nil {
-		cancel := e.beforeRollback
-		e.beforeRollback = nil
-		return &cancelReadTx{tx, cancel}, nil
+	if err != nil {
+		return nil, err
 	}
-	return tx, err
+	return &cancelReadTx{tx, e}, nil
 }
 
 type cancelReadTx struct {
 	engine.Transaction
-	cancel context.CancelFunc
+	owner *cancelReadEngine
+}
+
+func (tx *cancelReadTx) GetStore(name []byte) (engine.Store, error) {
+	tx.owner.storeLookups++
+	return tx.Transaction.GetStore(name)
 }
 
 func (tx *cancelReadTx) Rollback() error {
-	tx.cancel()
+	if tx.owner.beforeRollback != nil {
+		tx.owner.beforeRollback()
+		tx.owner.beforeRollback = nil
+	}
 	return tx.Transaction.Rollback()
 }
 
 func TestGenjiCanceledMetaReadAllowsWrite(t *testing.T) {
 	for _, meta := range []string{"sql", "plan"} {
-		for _, phase := range []string{"begin", "rollback"} {
+		for _, phase := range []string{"before-lookup", "begin", "rollback"} {
 			t.Run(meta+"/"+phase, func(t *testing.T) {
 				b, err := badgerengine.NewEngine(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
 				require.NoError(t, err)
@@ -101,12 +112,16 @@ func TestGenjiCanceledMetaReadAllowsWrite(t *testing.T) {
 				require.NoError(t, err)
 				db, err := NewGenjiDBFromGenji(g)
 				require.NoError(t, err)
+				e.readBegins, e.storeLookups = 0, 0
 
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				if phase == "begin" {
+				switch phase {
+				case "before-lookup":
+					cancel()
+				case "begin":
 					e.beforeBegin = cancel
-				} else {
+				case "rollback":
 					e.beforeRollback = cancel
 				}
 				if meta == "sql" {
@@ -115,6 +130,12 @@ func TestGenjiCanceledMetaReadAllowsWrite(t *testing.T) {
 					_, _, err = db.QueryPlanMeta(ctx, "01")
 				}
 				require.ErrorIs(t, err, context.Canceled)
+				switch phase {
+				case "before-lookup":
+					require.Zero(t, e.readBegins, "a pre-canceled lookup must skip the read transaction")
+				case "begin":
+					require.Zero(t, e.storeLookups, "cancellation at lock acquisition must skip the digest lookup")
+				}
 
 				written := make(chan error, 1)
 				go func() {
