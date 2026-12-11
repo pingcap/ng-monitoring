@@ -190,8 +190,31 @@ func (d *genjiDB) WriteSQLMeta(ctx context.Context, meta *tipb.SQLMeta) error {
 	return prepare.Exec(hex.EncodeToString(meta.SqlDigest), meta.NormalizedSql, meta.IsInternalSql)
 }
 
+// queryDigestMeta keeps cancellation outside the Genji transaction. Genji
+// v0.13 holds its database lock across engine.Begin and Rollback. If the
+// Badger adapter returns a context error, Genji can leave the lock held.
+func (d *genjiDB) queryDigestMeta(ctx context.Context, query, digest string) (types.Document, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var doc types.Document
+	err := d.db.WithContext(context.WithoutCancel(ctx)).View(func(tx *genji.Tx) error {
+		// Acquiring Genji's read lock may have waited for a writer.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var err error
+		doc, err = tx.QueryDocument(query, digest)
+		return err
+	})
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return nil, cancelErr
+	}
+	return doc, err
+}
+
 func (d *genjiDB) QuerySQLMeta(ctx context.Context, digest string) (string, error) {
-	r, err := d.db.WithContext(ctx).QueryDocument("SELECT sql_text FROM sql_digest WHERE digest = ?", digest)
+	r, err := d.queryDigestMeta(ctx, "SELECT sql_text FROM sql_digest WHERE digest = ?", digest)
 	if err != nil {
 		if err == genjierrors.ErrDocumentNotFound {
 			return "", nil
@@ -210,7 +233,7 @@ func (d *genjiDB) DeleteSQLMetaBeforeTs(ctx context.Context, ts int64) error {
 }
 
 func (d *genjiDB) QueryPlanMeta(ctx context.Context, digest string) (string, string, error) {
-	r, err := d.db.WithContext(ctx).QueryDocument("SELECT plan_text, encoded_plan FROM plan_digest WHERE digest = ?", digest)
+	r, err := d.queryDigestMeta(ctx, "SELECT plan_text, encoded_plan FROM plan_digest WHERE digest = ?", digest)
 	if err != nil {
 		if err == genjierrors.ErrDocumentNotFound {
 			return "", "", nil
