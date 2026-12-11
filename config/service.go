@@ -117,5 +117,9 @@ func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB
 		return err
 	}
 
-	return saveConfigIntoStorage(docDB)
+	if err := saveConfigIntoStorage(docDB); err != nil {
+		return err
+	}
+	clearInvalidPersistedContinueProfiling()
+	return nil
 }
