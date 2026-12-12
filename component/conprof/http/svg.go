@@ -7,7 +7,8 @@ import (
 	"strconv"
 	"time"
 
-	graphviz "github.com/goccy/go-graphviz"
+	"github.com/pingcap/ng-monitoring/component/conprof/internal/svg"
+
 	"github.com/google/pprof/driver"
 	"github.com/google/pprof/profile"
 )
@@ -23,18 +24,7 @@ func ConvertToSVG(protoData []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	g := graphviz.New()
-	graph, err := graphviz.ParseBytes(dotData)
-	if err != nil {
-		return nil, err
-	}
-
-	buf := bytes.NewBuffer(nil)
-	err = g.Render(graph, graphviz.SVG, buf)
-	if err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return svg.Render(dotData)
 }
 
 func convertToDot(p *profile.Profile) ([]byte, error) {

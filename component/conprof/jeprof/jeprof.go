@@ -1,7 +1,6 @@
 package jeprof
 
 import (
-	"bytes"
 	_ "embed"
 	"fmt"
 	"io"
@@ -9,7 +8,8 @@ import (
 	"os/exec"
 	"strings"
 
-	graphviz "github.com/goccy/go-graphviz"
+	"github.com/pingcap/ng-monitoring/component/conprof/internal/svg"
+
 	"github.com/prometheus/common/config"
 )
 
@@ -73,26 +73,7 @@ func ConvertToSVG(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	svgContent, err := convertDotToSVG(dotContent)
-	if err != nil {
-		return nil, err
-	}
-	return svgContent, nil
-}
-
-func convertDotToSVG(dotData []byte) ([]byte, error) {
-	g := graphviz.New()
-	graph, err := graphviz.ParseBytes(dotData)
-	if err != nil {
-		return nil, err
-	}
-
-	buf := bytes.NewBuffer(nil)
-	err = g.Render(graph, graphviz.SVG, buf)
-	if err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return svg.Render(dotContent)
 }
 
 func ConvertToText(data []byte) ([]byte, error) {
