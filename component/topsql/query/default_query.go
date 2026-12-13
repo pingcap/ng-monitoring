@@ -1405,10 +1405,16 @@ func splitTopSQLDigests(digests []string, buildQuery func(matcher string) (strin
 		if len(first) > maxTSDBQueryBytes {
 			return nil, fmt.Errorf("Top SQL query exceeds %d bytes even with one digest", maxTSDBQueryBytes)
 		}
-		// Adding escaped alternatives only increases these expressions' byte
-		// length. Find the largest fitting prefix without rebuilding all prefixes
-		// (which makes large Top requests allocate quadratically).
-		low, high := i+1, len(digests)
+		// Searching the entire tail rebuilds oversized matchers for every
+		// batch. Even before escaping, the raw digests and their separators
+		// must fit. Use that necessary condition to bound the search, then
+		// keep checking the full expression for the exact split.
+		low, high := i+1, i+1
+		remaining := maxTSDBQueryBytes - len(digests[i])
+		for high < len(digests) && len(digests[high]) < remaining {
+			remaining -= 1 + len(digests[high]) // '|' and the next digest
+			high++
+		}
 		for low < high {
 			mid := low + (high-low+1)/2
 			queryStr, err := buildQuery(", sql_digest=~" + sqlDigestRegexp(digests[i:mid]))
