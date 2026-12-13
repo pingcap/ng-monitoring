@@ -1,6 +1,7 @@
 package subscriber_test
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/pingcap/ng-monitoring/component/subscriber"
@@ -9,6 +10,7 @@ import (
 	"github.com/pingcap/ng-monitoring/config/pdvariable"
 
 	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/require"
 )
 
 type testSuite struct {
@@ -30,6 +32,17 @@ func newTestSuite(controller subscriber.SubscribeController) *testSuite {
 
 func (ts *testSuite) close() {
 	ts.subscriber.Close()
+}
+
+func TestManagerStopsWhenPDVariableSubscriptionCloses(t *testing.T) {
+	controller := NewMockSubscribeController(gomock.NewController(t))
+	controller.EXPECT().IsEnabled().Return(false).AnyTimes()
+	// Stop closes existing subscriptions and returns a closed channel to
+	// subscribers that arrive after shutdown.
+	vars := make(pdvariable.Subscriber)
+	close(vars)
+	manager := subscriber.NewManager(t.Context(), &sync.WaitGroup{}, nil, vars, nil, nil, controller)
+	require.NotPanics(t, manager.Run)
 }
 
 func TestSubscriberBasic(t *testing.T) {
