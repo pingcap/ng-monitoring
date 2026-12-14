@@ -74,17 +74,12 @@ func NewManager(
 func (m *Manager) Run() {
 	defer m.clearScrapers()
 	ticker := time.NewTicker(schemaCheckInterval)
-	defer ticker.Stop()
 	for {
 		select {
 		case getCfg := <-m.cfgSubscriber:
 			m.subscribeController.UpdateConfig(getCfg())
 			m.httpCli = m.subscribeController.NewHTTPClient()
-		case getVars, ok := <-m.varSubscriber:
-			if !ok {
-				// The variable loader has stopped, possibly before we subscribed.
-				return
-			}
+		case getVars := <-m.varSubscriber:
 			m.subscribeController.UpdatePDVariable(getVars())
 		case getTopology := <-m.topoSubscriber:
 			m.components = getTopology()

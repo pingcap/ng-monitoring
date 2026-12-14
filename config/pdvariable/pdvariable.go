@@ -23,22 +23,13 @@ var (
 	defaultRetryCnt      = 5
 	defaultTimeout       = time.Second
 	defaultRetryInterval = time.Millisecond * 200
-	defaultLoadInterval  = time.Minute
-	defaultWatchRetry    = time.Second
 )
 
 func Init(do *domain.Domain) {
-	ctx, cancel := context.WithCancel(context.Background())
-	l := &variableLoader{
-		do:     do,
-		cancel: cancel,
-	}
+	loader = &variableLoader{do: do}
 	defVar := DefaultPDVariable()
-	l.variable.Store(*defVar)
-	loader = l
-	go utils.GoWithRecovery(func() {
-		l.loadGlobalConfigLoop(ctx)
-	}, nil)
+	loader.variable.Store(*defVar)
+	go utils.GoWithRecovery(loader.start, nil)
 }
 
 type PDVariable struct {
@@ -65,8 +56,13 @@ type variableLoader struct {
 	variable atomic.Value
 
 	sync.Mutex
-	stopped     bool
 	subscribers []Subscriber
+}
+
+func (l *variableLoader) start() {
+	ctx, cancel := context.WithCancel(context.Background())
+	l.cancel = cancel
+	l.loadGlobalConfigLoop(ctx)
 }
 
 func Stop() {
@@ -74,11 +70,9 @@ func Stop() {
 		loader.cancel()
 
 		loader.Lock()
-		loader.stopped = true
 		for _, ch := range loader.subscribers {
 			close(ch)
 		}
-		loader.subscribers = nil
 		loader.Unlock()
 	}
 }
@@ -93,32 +87,17 @@ func (l *variableLoader) loadGlobalConfigLoop(ctx context.Context) {
 		return
 	}
 
-	ticker := time.NewTicker(defaultLoadInterval)
-	defer ticker.Stop()
+	ticker := time.NewTicker(time.Minute)
 	watchCh := etcdCli.Watch(ctx, GlobalConfigPath, clientv3.WithPrefix())
-
-	cur := l.load()
-	loaded := false
-	applyFullLoad := func(newCfg *PDVariable, logMsg string) {
-		if newCfg == nil {
-			return
-		}
-		changed := *newCfg != cur
-		firstSuccess := !loaded
-		cur = *newCfg
-		loaded = true
-		if firstSuccess || changed {
-			l.variable.Store(cur)
-			log.Info(logMsg, zap.Reflect("cfg", cur))
-			l.notifySubscriber()
-		}
-	}
 
 	cfg, err := l.loadAllGlobalConfig(ctx)
 	if err != nil {
 		log.Error("first load global config failed", zap.Error(err))
+		cfg = DefaultPDVariable()
 	} else {
-		applyFullLoad(cfg, "first load global config")
+		log.Info("first load global config", zap.Reflect("global-config", cfg))
+		l.variable.Store(*cfg)
+		l.notifySubscriber()
 	}
 
 	for {
@@ -127,56 +106,43 @@ func (l *variableLoader) loadGlobalConfigLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			newCfg, err := l.loadAllGlobalConfig(ctx)
-			if err != nil {
+			if err != nil || newCfg == nil {
 				log.Error("load global config failed", zap.Error(err))
-			} else {
-				applyFullLoad(newCfg, "load global config")
+			} else if cfg != nil {
+				if newCfg != cfg {
+					l.variable.Store(*newCfg)
+					cfg = newCfg
+					log.Info("load global config", zap.Reflect("cfg", cfg))
+					l.notifySubscriber()
+				}
 			}
 		case e, ok := <-watchCh:
 			if !ok {
-				if ctx.Err() != nil {
-					return
-				}
 				log.Info("global config watch channel closed")
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(defaultWatchRetry):
-				}
-				if ctx.Err() != nil {
-					return
-				}
 				etcdCli, err = l.do.GetEtcdClient()
 				if err != nil {
 					return
 				}
 				watchCh = etcdCli.Watch(ctx, GlobalConfigPath, clientv3.WithPrefix())
-				if newCfg, err := l.loadAllGlobalConfig(ctx); err != nil {
-					log.Error("load global config failed", zap.Error(err))
-				} else {
-					applyFullLoad(newCfg, "load global config")
+				// sleep a while to avoid too often.
+				time.Sleep(time.Second)
+			} else {
+				newCfg := *cfg
+				for _, event := range e.Events {
+					if event.Type != mvccpb.PUT {
+						continue
+					}
+					err = l.parseGlobalConfig(string(event.Kv.Key), string(event.Kv.Value), &newCfg)
+					if err != nil {
+						log.Error("load global config failed", zap.Error(err))
+					}
+					log.Info("watch global config changed", zap.Reflect("cfg", newCfg))
 				}
-				continue
-			}
-			if e.Err() != nil {
-				log.Warn("watch global config failed", zap.Error(e.Err()))
-				continue
-			}
-			newCfg := cur
-			for _, event := range e.Events {
-				if event.Type != mvccpb.PUT {
-					continue
+				if newCfg != *cfg {
+					l.variable.Store(newCfg)
+					*cfg = newCfg
+					l.notifySubscriber()
 				}
-				err = l.parseGlobalConfig(string(event.Kv.Key), string(event.Kv.Value), &newCfg)
-				if err != nil {
-					log.Error("load global config failed", zap.Error(err))
-				}
-				log.Info("watch global config changed", zap.Reflect("cfg", newCfg))
-			}
-			if newCfg != cur {
-				cur = newCfg
-				l.variable.Store(cur)
-				l.notifySubscriber()
 			}
 		}
 	}
@@ -201,14 +167,7 @@ func (l *variableLoader) loadAllGlobalConfig(ctx context.Context) (*PDVariable, 
 		cancel()
 		if err != nil {
 			log.Debug("load global config failed.", zap.Error(err))
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(defaultRetryInterval):
-			}
+			time.Sleep(defaultRetryInterval)
 			continue
 		}
 		cfg := DefaultPDVariable()
@@ -243,13 +202,9 @@ func (l *variableLoader) parseGlobalConfig(key, value string, cfg *PDVariable) e
 func (l *variableLoader) subscribe() Subscriber {
 	ch := make(Subscriber, 1)
 	l.Lock()
-	defer l.Unlock()
-	if l.stopped {
-		close(ch)
-		return ch
-	}
 	l.subscribers = append(l.subscribers, ch)
 	ch <- l.load
+	l.Unlock()
 	return ch
 }
 
@@ -259,10 +214,6 @@ func (l *variableLoader) load() PDVariable {
 
 func (l *variableLoader) notifySubscriber() {
 	l.Lock()
-	defer l.Unlock()
-	if l.stopped {
-		return
-	}
 
 	for _, ch := range l.subscribers {
 		select {
@@ -270,4 +221,6 @@ func (l *variableLoader) notifySubscriber() {
 		default:
 		}
 	}
+
+	l.Unlock()
 }
