@@ -32,10 +32,12 @@ func TestRenderConcurrent(t *testing.T) {
 func TestRenderAlreadyCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	// Both the slot and ctx.Done are ready. Never start a native render
-	// or keep the slot when cancellation wins.
-	data, err := Render(ctx, []byte("digraph { root -> canceled }"))
-	require.ErrorIs(t, err, context.Canceled)
-	require.Nil(t, data)
-	require.Empty(t, graphvizSlot)
+	// Both select cases are ready. Exercise the cancellation recheck when
+	// the slot wins as well as the direct cancellation path.
+	for range 64 {
+		data, err := Render(ctx, []byte("digraph { root -> canceled }"))
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, data)
+		require.Empty(t, graphvizSlot)
+	}
 }

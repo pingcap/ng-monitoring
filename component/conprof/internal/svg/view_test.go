@@ -17,8 +17,8 @@ import (
 	"github.com/pingcap/ng-monitoring/component/conprof/internal/svg"
 	"github.com/pingcap/ng-monitoring/component/conprof/meta"
 	"github.com/pingcap/ng-monitoring/database/docdb"
-	"github.com/pingcap/ng-monitoring/utils/testutil"
 
+	"github.com/genjidb/genji"
 	"github.com/gin-gonic/gin"
 	"github.com/google/pprof/profile"
 	"github.com/stretchr/testify/require"
@@ -40,7 +40,11 @@ func makeCPUProfile(t *testing.T, name string) []byte {
 }
 
 func TestConcurrentProfileGraphViews(t *testing.T) {
-	db, err := docdb.NewGenjiDBFromGenji(testutil.NewGenjiDB(t, t.TempDir()))
+	// Use Genji's memory engine so a Badger worker outside synctest cannot
+	// close a channel created by a profile read inside the bubble.
+	g, err := genji.Open(":memory:")
+	require.NoError(t, err)
+	db, err := docdb.NewGenjiDBFromGenji(g)
 	require.NoError(t, err)
 	defer db.Close()
 	require.NoError(t, conprof.Init(db, nil))
