@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
-	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/ng-monitoring/component/conprof"
@@ -17,8 +17,8 @@ import (
 	"github.com/pingcap/ng-monitoring/component/conprof/internal/svg"
 	"github.com/pingcap/ng-monitoring/component/conprof/meta"
 	"github.com/pingcap/ng-monitoring/database/docdb"
-	"github.com/pingcap/ng-monitoring/utils/testutil"
 
+	"github.com/genjidb/genji"
 	"github.com/gin-gonic/gin"
 	"github.com/google/pprof/profile"
 	"github.com/stretchr/testify/require"
@@ -40,7 +40,11 @@ func makeCPUProfile(t *testing.T, name string) []byte {
 }
 
 func TestConcurrentProfileGraphViews(t *testing.T) {
-	db, err := docdb.NewGenjiDBFromGenji(testutil.NewGenjiDB(t, t.TempDir()))
+	// Use Genji's memory engine so a Badger worker outside synctest cannot
+	// close a channel created by a profile read inside the bubble.
+	g, err := genji.Open(":memory:")
+	require.NoError(t, err)
+	db, err := docdb.NewGenjiDBFromGenji(g)
 	require.NoError(t, err)
 	defer db.Close()
 	require.NoError(t, conprof.Init(db, nil))
@@ -96,62 +100,52 @@ type graphView struct {
 
 func checkGraphViews(t *testing.T, router http.Handler, views ...graphView) {
 	t.Helper()
-	// Keep Badger's background workers and the Perl process outside synctest.
-	// Only the render slot needs synchronization, after DOT preparation.
-	waiting, release := svg.HoldSlot(t)
-	var requests sync.WaitGroup
-	// Release before joining failed requests, then let HoldSlot remove its hook.
-	t.Cleanup(requests.Wait)
-	t.Cleanup(release)
-
-	request := func(ctx context.Context, v graphView) <-chan *httptest.ResponseRecorder {
-		t.Helper()
-		done := make(chan *httptest.ResponseRecorder, 1)
-		requests.Go(func() {
-			rec := httptest.NewRecorder()
-			router.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, v.path, nil))
-			done <- rec
-		})
-		select {
-		case <-waiting:
-		case <-done:
-			t.Fatalf("%s bypassed the shared render slot", v.label)
-		case <-time.After(10 * time.Second):
-			t.Fatalf("%s did not reach the render slot", v.label)
+	synctest.Test(t, func(t *testing.T) {
+		release := svg.HoldSlot(t)
+		request := func(ctx context.Context, v graphView) <-chan *httptest.ResponseRecorder {
+			t.Helper()
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, v.path, nil))
+				done <- rec
+			}()
+			// Let each converter finish its own DOT preparation, including
+			// the Perl subprocess. Neither may return while the slot is held.
+			synctest.Wait()
+			require.Empty(t, done, "%s bypassed the shared render slot", v.label)
+			return done
 		}
-		return done
-	}
 
-	live := make([]<-chan *httptest.ResponseRecorder, len(views))
-	for i, v := range views {
-		live[i] = request(t.Context(), v)
-		ctx, cancel := context.WithCancel(t.Context())
-		queued := request(ctx, v)
-		cancel()
-		select {
-		case rec := <-queued:
+		live := make([]<-chan *httptest.ResponseRecorder, len(views))
+		for i, v := range views {
+			live[i] = request(context.Background(), v)
+			ctx, cancel := context.WithCancel(context.Background())
+			queued := request(ctx, v)
+			cancel()
+			synctest.Wait()
+			require.Len(t, queued, 1, "%s still waiting after cancellation", v.label)
+			rec := <-queued
 			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 			require.Contains(t, rec.Body.String(), context.Canceled.Error())
-		case <-time.After(5 * time.Second):
-			t.Fatalf("%s still waiting after cancellation", v.label)
 		}
-	}
 
-	release()
-	for i, v := range views {
-		rec := <-live[i]
-		require.Equal(t, http.StatusOK, rec.Code)
-		// pprof may also return 200 with a raw profile on conversion failure.
-		var graph struct {
-			XMLName xml.Name `xml:"http://www.w3.org/2000/svg svg"`
-		}
-		require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &graph))
-		body := rec.Body.String()
-		require.Contains(t, body, ">"+v.label+"</text>")
-		for j, other := range views {
-			if i != j {
-				require.NotContains(t, body, other.label)
+		release()
+		for i, v := range views {
+			rec := <-live[i]
+			require.Equal(t, http.StatusOK, rec.Code)
+			// pprof may also return 200 with a raw profile on conversion failure.
+			var graph struct {
+				XMLName xml.Name `xml:"http://www.w3.org/2000/svg svg"`
+			}
+			require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &graph))
+			body := rec.Body.String()
+			require.Contains(t, body, ">"+v.label+"</text>")
+			for j, other := range views {
+				if i != j {
+					require.NotContains(t, body, other.label)
+				}
 			}
 		}
-	}
+	})
 }
