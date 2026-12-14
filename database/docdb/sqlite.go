@@ -92,9 +92,6 @@ func (d *sqliteDB) LoadConfig(ctx context.Context) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if res.Err() != nil {
-		return nil, res.Err()
-	}
 	defer res.Close()
 	cfgMap := make(map[string]string)
 	for res.Next() {
@@ -103,6 +100,9 @@ func (d *sqliteDB) LoadConfig(ctx context.Context) (map[string]string, error) {
 			return nil, err
 		}
 		cfgMap[module] = config
+	}
+	if err := res.Err(); err != nil {
+		return nil, err
 	}
 	return cfgMap, nil
 }
@@ -196,9 +196,6 @@ func (d *sqliteDB) ConprofQueryTargetInfo(ctx context.Context, target meta.Profi
 	if err != nil {
 		return err
 	}
-	if res.Err() != nil {
-		return res.Err()
-	}
 	defer res.Close()
 	for res.Next() {
 		info := meta.TargetInfo{}
@@ -210,7 +207,7 @@ func (d *sqliteDB) ConprofQueryTargetInfo(ctx context.Context, target meta.Profi
 			return err
 		}
 	}
-	return nil
+	return res.Err()
 }
 
 func (d *sqliteDB) ConprofQueryAllProfileTargets(ctx context.Context, f func(target meta.ProfileTarget, info meta.TargetInfo) error) error {
@@ -218,9 +215,6 @@ func (d *sqliteDB) ConprofQueryAllProfileTargets(ctx context.Context, f func(tar
 	res, err := d.db.QueryContext(ctx, sql)
 	if err != nil {
 		return err
-	}
-	if res.Err() != nil {
-		return res.Err()
 	}
 	defer res.Close()
 	for res.Next() {
@@ -234,7 +228,7 @@ func (d *sqliteDB) ConprofQueryAllProfileTargets(ctx context.Context, f func(tar
 			return err
 		}
 	}
-	return nil
+	return res.Err()
 }
 
 func (d *sqliteDB) ConprofWriteProfileData(ctx context.Context, id, ts int64, data []byte) error {
@@ -249,9 +243,6 @@ func (d *sqliteDB) ConprofQueryProfileData(ctx context.Context, id, begin, end i
 	if err != nil {
 		return err
 	}
-	if res.Err() != nil {
-		return res.Err()
-	}
 	defer res.Close()
 	for res.Next() {
 		var ts int64
@@ -264,7 +255,7 @@ func (d *sqliteDB) ConprofQueryProfileData(ctx context.Context, id, begin, end i
 			return err
 		}
 	}
-	return nil
+	return res.Err()
 }
 
 func (d *sqliteDB) ConprofDeleteProfileDataBeforeTs(ctx context.Context, id, ts int64) error {
@@ -285,9 +276,6 @@ func (d *sqliteDB) ConprofQueryProfileMeta(ctx context.Context, id, begin, end i
 	if err != nil {
 		return err
 	}
-	if res.Err() != nil {
-		return res.Err()
-	}
 	defer res.Close()
 	for res.Next() {
 		var ts int64
@@ -300,7 +288,7 @@ func (d *sqliteDB) ConprofQueryProfileMeta(ctx context.Context, id, begin, end i
 			return err
 		}
 	}
-	return nil
+	return res.Err()
 }
 
 func (d *sqliteDB) ConprofDeleteProfileMetaBeforeTs(ctx context.Context, id, ts int64) error {
