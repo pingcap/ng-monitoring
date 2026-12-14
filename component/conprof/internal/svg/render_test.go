@@ -1,6 +1,7 @@
 package svg
 
 import (
+	"context"
 	"encoding/xml"
 	"fmt"
 	"testing"
@@ -15,7 +16,7 @@ func TestRenderConcurrent(t *testing.T) {
 			t.Parallel()
 			dot := []byte("digraph { root -> " + name + " }")
 			for range 4 {
-				data, err := Render(dot)
+				data, err := Render(t.Context(), dot)
 				require.NoError(t, err)
 				var graph struct {
 					XMLName xml.Name `xml:"http://www.w3.org/2000/svg svg"`
@@ -26,4 +27,15 @@ func TestRenderConcurrent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRenderAlreadyCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Both the slot and ctx.Done are ready. Never start a native render
+	// or keep the slot when cancellation wins.
+	data, err := Render(ctx, []byte("digraph { root -> canceled }"))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, data)
+	require.Empty(t, graphvizSlot)
 }

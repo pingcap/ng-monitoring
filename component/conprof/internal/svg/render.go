@@ -2,19 +2,28 @@ package svg
 
 import (
 	"bytes"
-	"sync"
+	"context"
 
 	"github.com/goccy/go-graphviz"
 )
 
 // Graphviz uses process-global state even with separate contexts. Keep all
 // native calls, including cleanup, serialized across pprof and jeprof.
-var graphvizMu sync.Mutex
+var graphvizSlot = make(chan struct{}, 1)
 
-// Render converts a DOT graph to SVG.
-func Render(dot []byte) ([]byte, error) {
-	graphvizMu.Lock()
-	defer graphvizMu.Unlock()
+// Render waits for exclusive access to Graphviz. Once started, native calls
+// must run to completion, including cleanup, even if the request is canceled.
+func Render(ctx context.Context, dot []byte) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case graphvizSlot <- struct{}{}:
+	}
+	defer func() { <-graphvizSlot }()
+	// Both cases may have been ready when the slot became available.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	g := graphviz.New()
 	defer func() { _ = g.Close() }()

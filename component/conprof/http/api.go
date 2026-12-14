@@ -311,13 +311,18 @@ func querySingleProfileView(c *gin.Context) ([]byte, error) {
 	}
 	if param.Targets[0].Component == topology.ComponentTiKV && param.Targets[0].Kind == meta.ProfileKindHeap {
 		if param.DataFormat == meta.ProfileDataFormatSVG {
-			return jeprof.ConvertToSVG(profileData)
+			return jeprof.ConvertToSVGContext(c.Request.Context(), profileData)
 		} else if param.DataFormat == meta.ProfileDataFormatText {
 			return jeprof.ConvertToText(profileData)
 		}
 	} else if param.DataFormat == meta.ProfileDataFormatSVG {
-		if svg, err := ConvertToSVG(profileData); err == nil {
+		ctx := c.Request.Context()
+		if svg, err := convertToSVG(ctx, profileData); err == nil {
 			return svg, nil
+		}
+		// Canceled requests should not fall back to the raw profile.
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 	}
 	return profileData, nil
