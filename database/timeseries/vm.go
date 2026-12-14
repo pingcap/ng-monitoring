@@ -19,6 +19,9 @@ import (
 	"github.com/VictoriaMetrics/VictoriaMetrics/app/vmstorage"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/cgroup"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/logger"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/memory"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/querytracer"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/storage"
 	"go.uber.org/zap"
 
 	"github.com/pingcap/log"
@@ -56,10 +59,34 @@ func Init(cfg *config.Config) {
 
 	startTime := time.Now()
 	vmstorage.Init(*maxConcurrentRequests, promql.ResetRollupResultCacheIfNeeded)
+	limitSearchSeries(int(cfg.TSDB.SearchMaxUniqueTimeseries))
 	vmselect.Init(*maxConcurrentRequests, *maxQueueDuration)
 	vminsert.Init()
 
 	logger.Infof("started VictoriaMetrics in %.3f seconds", time.Since(startTime).Seconds())
+}
+
+// VM v1.122.25 computes the effective limit but passes the original query
+// limit to storage.Search.Init. Clamp the embedded search entry point before
+// vmselect starts. Remove this workaround once VM includes the fix for
+// https://github.com/VictoriaMetrics/VictoriaMetrics/issues/11905.
+func limitSearchSeries(limit int) {
+	if limit <= 0 {
+		// Match VM's automatic budget of 200 bytes per series per concurrent query.
+		if *maxConcurrentRequests <= 0 {
+			return
+		}
+		limit = max(1, memory.Remaining()/200 / *maxConcurrentRequests)
+	}
+	getSearch := vmstorage.GetSearch
+	vmstorage.GetSearch = func(qt *querytracer.Tracer, sq *storage.SearchQuery, deadline uint64) (*storage.Search, int, error) {
+		if sq.MaxMetrics > 0 && sq.MaxMetrics <= limit {
+			return getSearch(qt, sq, deadline)
+		}
+		bounded := *sq
+		bounded.MaxMetrics = limit
+		return getSearch(qt, &bounded, deadline)
+	}
 }
 
 // setVMFlags translates the [tsdb] config options into VictoriaMetrics command-line flags.
