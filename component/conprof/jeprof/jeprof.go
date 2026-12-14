@@ -1,6 +1,7 @@
 package jeprof
 
 import (
+	"context"
 	_ "embed"
 	"fmt"
 	"io"
@@ -56,24 +57,44 @@ func FetchRaw(url string, cfg config.HTTPClientConfig) ([]byte, error) {
 }
 
 func ConvertToSVG(data []byte) ([]byte, error) {
+	return ConvertToSVGContext(context.Background(), data)
+}
+
+// ConvertToSVGContext allows cancellation during DOT generation and while
+// waiting for Graphviz.
+func ConvertToSVGContext(ctx context.Context, data []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dot, err := convertToDot(ctx, data)
+	if err != nil {
+		return nil, err
+	}
+	return svg.Render(ctx, dot)
+}
+
+func convertToDot(ctx context.Context, data []byte) ([]byte, error) {
 	f, err := os.CreateTemp("", "prof")
 	if err != nil {
 		return nil, err
 	}
 	defer os.Remove(f.Name())
-	_, err = f.Write(data)
-	if err != nil {
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
 		return nil, err
 	}
 
-	cmd := exec.Command("perl", "/dev/stdin", "--dot", f.Name()) //nolint:gosec
+	cmd := exec.CommandContext(ctx, "perl", "/dev/stdin", "--dot", f.Name()) //nolint:gosec
 	cmd.Stdin = strings.NewReader(jeprof)
 	cmd.Env = prepareJeprofEnv()
 	dotContent, err := cmd.Output()
-	if err != nil {
-		return nil, err
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	return svg.Render(dotContent)
+	return dotContent, err
 }
 
 func ConvertToText(data []byte) ([]byte, error) {
