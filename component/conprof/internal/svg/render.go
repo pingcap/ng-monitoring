@@ -11,9 +11,14 @@ import (
 // native calls, including cleanup, serialized across pprof and jeprof.
 var graphvizSlot = make(chan struct{}, 1)
 
+var testHookBeforeSlotWait func()
+
 // Render waits for exclusive access to Graphviz. Once started, native calls
 // must run to completion, including cleanup, even if the request is canceled.
 func Render(ctx context.Context, dot []byte) ([]byte, error) {
+	if testHookBeforeSlotWait != nil {
+		testHookBeforeSlotWait()
+	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()

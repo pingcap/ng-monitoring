@@ -3,20 +3,14 @@ package svg
 import (
 	"sync"
 	"testing"
-	"testing/synctest"
 )
 
-// HoldSlot reserves the shared slot for a non-parallel test. Create the
-// channel in its synctest bubble so Wait can observe blocked senders.
-func HoldSlot(t *testing.T) func() {
-	original := graphvizSlot
-	graphvizSlot = make(chan struct{}, cap(original))
+// HoldSlot reserves the real slot and reports each attempt to acquire it.
+// The caller must join all requests before this non-parallel test ends.
+func HoldSlot(t *testing.T) (waiting <-chan struct{}, release func()) {
 	graphvizSlot <- struct{}{}
-	release := sync.OnceFunc(func() { <-graphvizSlot })
-	t.Cleanup(func() {
-		release()
-		synctest.Wait()
-		graphvizSlot = original
-	})
-	return release
+	entered := make(chan struct{}, 1)
+	testHookBeforeSlotWait = func() { entered <- struct{}{} }
+	t.Cleanup(func() { testHookBeforeSlotWait = nil })
+	return entered, sync.OnceFunc(func() { <-graphvizSlot })
 }
