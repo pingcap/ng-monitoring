@@ -1,6 +1,7 @@
 package svg
 
 import (
+	"encoding/xml"
 	"fmt"
 	"testing"
 
@@ -16,9 +17,12 @@ func TestRenderConcurrent(t *testing.T) {
 			for range 4 {
 				data, err := Render(dot)
 				require.NoError(t, err)
-				require.Contains(t, string(data), "<svg")
-				require.Contains(t, string(data), "<title>"+name+"</title>")
-				require.Contains(t, string(data), "</svg>")
+				var graph struct {
+					XMLName xml.Name `xml:"http://www.w3.org/2000/svg svg"`
+					Titles  []string `xml:"g>g>title"`
+				}
+				require.NoError(t, xml.Unmarshal(data, &graph))
+				require.ElementsMatch(t, []string{"root", name, "root->" + name}, graph.Titles)
 			}
 		})
 	}
