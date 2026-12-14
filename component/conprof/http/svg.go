@@ -2,6 +2,7 @@ package http
 
 import (
 	"bytes"
+	"context"
 	"flag"
 	"io"
 	"strconv"
@@ -14,6 +15,13 @@ import (
 )
 
 func ConvertToSVG(protoData []byte) ([]byte, error) {
+	return convertToSVG(context.Background(), protoData)
+}
+
+func convertToSVG(ctx context.Context, protoData []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	p, err := profile.ParseData(protoData)
 	if err != nil {
 		return nil, err
@@ -24,7 +32,7 @@ func ConvertToSVG(protoData []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	return svg.Render(dotData)
+	return svg.Render(ctx, dotData)
 }
 
 func convertToDot(p *profile.Profile) ([]byte, error) {
