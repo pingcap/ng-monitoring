@@ -6,8 +6,6 @@ import (
 
 	"github.com/pingcap/ng-monitoring/config"
 
-	// Registers the search.maxQueryDuration flag so the wiring below can be verified.
-	_ "github.com/VictoriaMetrics/VictoriaMetrics/app/vmselect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,8 +31,8 @@ func TestSetVMFlagsSearchMaxQueryDuration(t *testing.T) {
 
 func TestSetVMFlagsSearchMaxQueueDuration(t *testing.T) {
 	f := flag.Lookup("search.maxQueueDuration")
-	require.NotNil(t, f, "VictoriaMetrics must register search.maxQueueDuration")
-	require.Equal(t, "10s", f.DefValue, "VictoriaMetrics registered default changed; update the documented default")
+	require.NotNil(t, f, "NGM must register search.maxQueueDuration")
+	require.Equal(t, "10s", f.DefValue, "registered default changed; update the documented default")
 
 	// Unset preserves the incoming flag value.
 	incoming := f.Value.String()
