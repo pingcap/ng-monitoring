@@ -155,6 +155,51 @@ func TestCombineHTTPWithFile(t *testing.T) {
 	require.Equal(t, cfg.PD.Endpoints, []string{"10.0.1.8:2479"})
 }
 
+func TestLoadInvalidPersistedContinueProfilingFlagLifecycle(t *testing.T) {
+	ts := testSuite{}
+	ts.setup(t)
+	defer ts.close(t)
+	defer StoreGlobalConfig(GetDefaultConfig())
+	addr := setupHTTPService(t, ts.db)
+
+	invalidPayloads := []string{
+		`{"enable":true,"profile_seconds":10,"interval_seconds":60,"timeout_seconds":120,"data_retention_seconds":-10}`,
+		`{"enable":true,"profile_seconds":10,"interval_seconds":60,"timeout_seconds":120,"data_retention_seconds":0}`,
+		`{"enable":true,"profile_seconds":10,"interval_seconds":60,"timeout_seconds":120,"data_retention_seconds":2592000}`,
+	}
+	for _, payload := range invalidPayloads {
+		require.NoError(t, ts.db.SaveConfig(context.Background(), map[string]string{
+			continuousProfilingModule: payload,
+		}))
+		StoreGlobalConfig(GetDefaultConfig())
+		require.NoError(t, LoadConfigFromStorage(context.Background(), ts.db))
+		require.True(t, HasInvalidPersistedContinueProfiling())
+		require.Equal(t, GetDefaultConfig().ContinueProfiling, GetGlobalConfig().ContinueProfiling)
+	}
+
+	// Unrelated config updates (such as SIGHUP PD endpoint reload) must not clear the flag.
+	UpdateGlobalConfig(func(cur Config) Config {
+		cur.PD = PD{Endpoints: []string{"10.0.1.9:2379"}}
+		return cur
+	})
+	require.True(t, HasInvalidPersistedContinueProfiling())
+
+	// Applying a valid config via HTTP persists it and clears the invalid-persisted block.
+	res, err := http.Post("http://"+addr+"/config", "application/json", bytes.NewReader([]byte(`{"continuous_profiling":{"enable":true,"data_retention_seconds":7200}}`)))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, res.StatusCode)
+	require.NoError(t, res.Body.Close())
+	require.False(t, HasInvalidPersistedContinueProfiling())
+
+	// Re-loading from storage picks up the newly persisted valid config cleanly.
+	StoreGlobalConfig(GetDefaultConfig())
+	require.NoError(t, LoadConfigFromStorage(context.Background(), ts.db))
+	require.False(t, HasInvalidPersistedContinueProfiling())
+	loaded := GetGlobalConfig()
+	require.True(t, loaded.ContinueProfiling.Enable)
+	require.Equal(t, 7200, loaded.ContinueProfiling.DataRetentionSeconds)
+}
+
 func setupHTTPService(t *testing.T, docDB docdb.DocDB) string {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)

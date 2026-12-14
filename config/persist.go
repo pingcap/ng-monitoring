@@ -22,6 +22,7 @@ func LoadConfigFromStorage(ctx context.Context, db docdb.DocDB) error {
 	}
 	UpdateGlobalConfig(func(curCfg Config) (res Config) {
 		res = curCfg
+		invalidPersistedContinueProfiling = false
 		for module, cfgStr := range cfgMap {
 			switch module {
 			case continuousProfilingModule:
@@ -31,8 +32,10 @@ func LoadConfigFromStorage(ctx context.Context, db docdb.DocDB) error {
 				}
 				if newCfg.Valid() {
 					res.ContinueProfiling = newCfg
+					invalidPersistedContinueProfiling = false
 				} else {
-					log.Info("load invalid config",
+					invalidPersistedContinueProfiling = true
+					log.Warn("load invalid persisted continuous_profiling config; keeping default config and skipping conprof GC until a valid config is applied",
 						zap.String("module", module),
 						zap.Reflect("module-config", newCfg))
 				}
