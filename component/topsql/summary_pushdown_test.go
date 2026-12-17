@@ -40,7 +40,7 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 				line(tc.out, "aa", "22", "t1", 0, 11) +
 				line(tc.in, "bb", "11", "t1", 0, 2) +
 				line(tc.out, "bb", "11", "t1", 0, 2) +
-				line(tc.in, "", "", "", 0, 2))
+				line(tc.in, "", "", "", 0, 200)) // Native Other outranks every SQL.
 			mainQueries := 0
 			var mainExpressions []string
 			dq := query.NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +72,7 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 				}
 				return item.LogicalIoBytes
 			}
-			s.Equal(uint64(6), usage(items[0]))
+			s.Equal(uint64(204), usage(items[0]))
 			s.Equal(uint64(126), usage(items[1]))
 			s.Require().Len(items[1].Plans, 2)
 			for _, plan := range items[1].Plans {

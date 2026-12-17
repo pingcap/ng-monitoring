@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -19,6 +20,7 @@ import (
 	"github.com/pingcap/ng-monitoring/database/docdb"
 	"github.com/pingcap/ng-monitoring/utils"
 
+	"github.com/VictoriaMetrics/metricsql"
 	"github.com/pingcap/log"
 	"github.com/wangjohn/quickselect"
 	"go.uber.org/zap"
@@ -57,6 +59,10 @@ const (
 type DefaultQuery struct {
 	vmselectHandler http.HandlerFunc
 	docDB           docdb.DocDB
+	// Request-local. A By Query subquery can retry with this exact storage
+	// filter if scanning a reused address exceeds a VM resource limit.
+	storageFallbackType string
+	storageFilterType   string
 }
 
 func NewDefaultQuery(vmselectHandler http.HandlerFunc, docDB docdb.DocDB) *DefaultQuery {
@@ -64,6 +70,12 @@ func NewDefaultQuery(vmselectHandler http.HandlerFunc, docDB docdb.DocDB) *Defau
 		vmselectHandler: vmselectHandler,
 		docDB:           docDB,
 	}
+}
+
+// Copy the reader so concurrent requests can select different types.
+func (dq DefaultQuery) withStorageFallback(instanceType string) *DefaultQuery {
+	dq.storageFallbackType = instanceType
+	return &dq
 }
 
 var _ Query = &DefaultQuery{}
@@ -197,8 +209,17 @@ func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowS
 		return nil
 	}
 
+	dq = dq.withStorageFallback(instanceType)
+
 	// adjust start to make result align to end
 	alignStartSecs := endSecs - (endSecs-startSecs)/windowSecs*windowSecs
+	// The topology metric has one series per address/type, independently of the
+	// number of SQL digests. Probe its historical index before widening scans.
+	// Missing/ambiguous inventory takes the exact path. Even on the lean path
+	// the result filter remains necessary for incomplete or late topology data.
+	if !dq.hasSingleSummaryType(ctx, alignStartSecs-windowSecs, endSecs, instance, instanceType) {
+		dq.storageFilterType = instanceType
+	}
 
 	orderBy = NormalizeOrderBy(orderBy)
 
@@ -355,9 +376,82 @@ func (dq *DefaultQuery) fetchQueryRange(ctx context.Context, queryStr string, st
 	return dq.fetchQuery(ctx, "/api/v1/query_range", params, metricResponse)
 }
 
-// fetchQuery shares the request's remaining budget across TSDB calls. VM uses
-// timeout for cooperative execution checks; context also cancels queued work.
+func (dq *DefaultQuery) hasSingleSummaryType(ctx context.Context, start, end int, instance, instanceType string) bool {
+	params := url.Values{
+		"match[]": {fmt.Sprintf("instance{instance=%q}", instance)},
+		"start":   {strconv.Itoa(start)}, "end": {strconv.Itoa(end)}, "limit": {"2"},
+	}
+	var series struct {
+		Data []instancesMetricRespDataResultMetric `json:"data"`
+	}
+	err := dq.executeQuery(ctx, "/api/v1/series", params, &series)
+	return err == nil && len(series.Data) == 1 && series.Data[0].Instance == instance && series.Data[0].InstanceType == instanceType
+}
+
 func (dq *DefaultQuery) fetchQuery(ctx context.Context, path string, params url.Values, target interface{}) error {
+	if dq.storageFilterType != "" {
+		params.Set("extra_label", "instance_type="+dq.storageFilterType)
+	}
+	err := dq.executeQuery(ctx, path, params, target)
+	if dq.storageFallbackType != "" && summaryScanLimit(err) && ctx.Err() == nil {
+		params.Set("query", storageFilteredSummaryExpr(params.Get("query"), dq.storageFallbackType))
+		params.Set("extra_label", "instance_type="+dq.storageFallbackType)
+		return dq.executeQuery(ctx, path, params, target)
+	}
+	return err
+}
+
+// The caller enforces the exact type on every storage selector via extra_label.
+// Remove the now-redundant type filter and aggregation key. In particular,
+// VM reserves much more memory for a grouped sum than for an ungrouped Other
+// total, even if there is only one type. Only parse on the exceptional path.
+func storageFilteredSummaryExpr(query, instanceType string) string {
+	expr, err := metricsql.Parse(query)
+	if err != nil {
+		return query
+	}
+	filter, ok := expr.(*metricsql.FuncExpr)
+	if !ok || filter.Name != "label_match" || len(filter.Args) != 3 {
+		return query
+	}
+	label, labelOK := filter.Args[1].(*metricsql.StringExpr)
+	pattern, patternOK := filter.Args[2].(*metricsql.StringExpr)
+	if !labelOK || label.S != "instance_type" || !patternOK || pattern.S != regexp.QuoteMeta(instanceType) {
+		return query
+	}
+	sum := filter.Args[0]
+	metricsql.VisitAll(sum, func(expr metricsql.Expr) {
+		aggr, ok := expr.(*metricsql.AggrFuncExpr)
+		if !ok || aggr.Name != "sum" || aggr.Modifier.Op != "by" {
+			return
+		}
+		keys := aggr.Modifier.Args
+		if len(keys) > 0 && keys[len(keys)-1] == "instance_type" {
+			aggr.Modifier.Args = keys[:len(keys)-1]
+			if len(aggr.Modifier.Args) == 0 {
+				aggr.Modifier = metricsql.ModifierExpr{}
+			}
+		}
+	})
+	return string(sum.AppendString(nil))
+}
+
+// A wider address scan may hit a series, sample or memory limit before
+// filtering the aggregated groups. Timeouts and cancellations retain their
+// normal behavior.
+func summaryScanLimit(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "the number of matching timeseries exceeds ") ||
+		strings.Contains(msg, "cannot select more than -search.maxSamplesPerQuery=") ||
+		strings.Contains(msg, "samples per series; either increase -search.maxSamplesPerSeries") ||
+		strings.Contains(msg, "according to -search.maxMemoryPerQuery=") ||
+		strings.Contains(msg, "total available memory for concurrent requests:")
+}
+
+func (dq *DefaultQuery) executeQuery(ctx context.Context, path string, params url.Values, target interface{}) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -475,27 +569,46 @@ func (dq *DefaultQuery) fetchInstantQuery(ctx context.Context, queryStr string, 
 
 // fetchTopSQLDigests returns the top SQL digests ranked by the orderBy metric summed over
 // the points a range query on [alignStartSecs, endSecs] with step windowSecs would cover.
-// The ranking runs inside the TSDB so that only `top` series are returned.
+// The TSDB returns at most one extra candidate for the digest-less group.
 // The selection is fixed for this request. Ranking and later queries do not share
 // a read snapshot: late samples can change curves without re-ranking the selection.
 func (dq *DefaultQuery) fetchTopSQLDigests(ctx context.Context, orderBy string, alignStartSecs, endSecs, windowSecs, top int, instance, instanceType string) ([]string, error) {
 	// Each range point at t sums (t-windowSecs, t], so all points together cover
 	// (alignStartSecs-windowSecs, endSecs].
 	rangeSecs := endSecs - alignStartSecs + windowSecs
-	selector := summarySelector(instance, instanceType, `, sql_digest!=""`)
-	queryStr, err := buildTopSQLDigestsQuery(orderBy, rangeSecs, top, instanceType, selector)
+	// Grouping by digest produces at most one digest-less group. Allow it to
+	// compete for an extra slot instead of scanning VM's non-empty digest index.
+	candidates := min(top, math.MaxInt-1) + 1
+	var resp sumMetricResp
+	// Ranking has a narrower fallback of its own: restore both the exact
+	// type and the non-empty digest predicate and request only top groups.
+	dq = dq.withStorageFallback("")
+	expr, err := buildTypedSummaryQuery(orderBy, rangeSecs, instance, instanceType, "", "sql_digest")
 	if err != nil {
 		return nil, err
 	}
-
-	var resp sumMetricResp
+	queryStr := fmt.Sprintf("topk(%d, %s)", candidates, expr)
 	if err := dq.fetchInstantQuery(ctx, queryStr, endSecs, windowSecs, &resp); err != nil {
-		return nil, err
+		if !summaryScanLimit(err) && !strings.Contains(err.Error(), "the response contains more than -search.maxResponseSeries=") {
+			return nil, err
+		}
+		selector := summarySelector(instance, instanceType, `, sql_digest!=""`)
+		queryStr, err := buildTopSQLDigestsQuery(orderBy, rangeSecs, top, instanceType, selector)
+		if err != nil {
+			return nil, err
+		}
+		if err := dq.fetchInstantQuery(ctx, queryStr, endSecs, windowSecs, &resp); err != nil {
+			return nil, err
+		}
 	}
 	digests := make([]string, 0, len(resp.Data.Results))
 	for _, r := range resp.Data.Results {
 		if r.Metric.SQLDigest != "" {
 			digests = append(digests, r.Metric.SQLDigest)
+			// VM returns an instant topk vector in descending value order.
+			if len(digests) == top {
+				break
+			}
 		}
 	}
 	return digests, nil
@@ -535,13 +648,16 @@ func (dq *DefaultQuery) fetchSumFromTSDB(ctx context.Context, name string, start
 	// Aggregate by (sql_digest, plan_digest): TiKV series also carry db/table labels, so the
 	// same digest pair can appear once per table.
 	windowSecs := endSecs - startSecs + 1
+	aggregate := func(extraMatchers, groupBy string) string {
+		query := fmt.Sprintf("sum(sum_over_time(%s{%s}[%ds])) by (%s)",
+			name, addressSelector(instance, extraMatchers), windowSecs, typedGrouping(groupBy))
+		return filterSummaryType(query, instanceType)
+	}
 	sumExpr := func(extraMatchers string) string {
-		return fmt.Sprintf("sum(sum_over_time(%s{%s}[%ds])) by (sql_digest, plan_digest)",
-			name, summarySelector(instance, instanceType, extraMatchers), windowSecs)
+		return aggregate(extraMatchers, "sql_digest, plan_digest")
 	}
 	totalExpr := func(extraMatchers string) string {
-		return fmt.Sprintf("sum(sum_over_time(%s{%s}[%ds]))",
-			name, summarySelector(instance, instanceType, extraMatchers), windowSecs)
+		return aggregate(extraMatchers, "")
 	}
 
 	if len(topDigests) == 0 {
@@ -938,13 +1054,41 @@ func (t *tsHeap) Pop() interface{} {
 }
 
 func buildOrderBySummaryQuery(orderBy string, windowSecs int, instance, instanceType string) (string, error) {
-	return buildAggregatedSummaryQuery(orderBy, windowSecs, instanceType, summarySelector(instance, instanceType, ""), "sql_digest, plan_digest")
+	return buildTypedSummaryQuery(orderBy, windowSecs, instance, instanceType, "", "sql_digest, plan_digest")
 }
 
 // summarySelector returns the label matchers selecting one instance, followed by extraMatchers
 // (which must start with ", " when not empty).
 func summarySelector(instance, instanceType, extraMatchers string) string {
 	return fmt.Sprintf("instance=%q, instance_type=%q%s", instance, instanceType, extraMatchers)
+}
+
+// The raw rollup scans one address. Keeping instance_type in each aggregation
+// key prevents different components at that address from ever sharing a sum.
+// Filter before topk so another type cannot occupy a ranking slot.
+func buildTypedSummaryQuery(orderBy string, windowSecs int, instance, instanceType, extraMatchers, groupBy string) (string, error) {
+	expr, err := buildAggregatedSummaryQuery(orderBy, windowSecs, instanceType,
+		addressSelector(instance, extraMatchers), typedGrouping(groupBy))
+	if err != nil {
+		return "", err
+	}
+	return filterSummaryType(expr, instanceType), nil
+}
+
+func addressSelector(instance, extraMatchers string) string {
+	return fmt.Sprintf("instance=%q%s", instance, extraMatchers)
+}
+
+func typedGrouping(groupBy string) string {
+	if groupBy == "" {
+		return "instance_type"
+	}
+	return groupBy + ", instance_type"
+}
+
+func filterSummaryType(expr, instanceType string) string {
+	// VM's label_match uses an anchored regexp.
+	return fmt.Sprintf(`label_match(%s, "instance_type", %q)`, expr, regexp.QuoteMeta(instanceType))
 }
 
 // sqlDigestRegexp returns a quoted regexp matching exactly the given SQL digests.
@@ -1038,13 +1182,13 @@ func splitTopSQLDigests(digests []string, buildQuery func(matcher string) (strin
 // buildTopSummaryBatchQuery returns a range query aggregating one batch of selected digests
 // per (sql digest, plan digest). matcher must start with ", ".
 func buildTopSummaryBatchQuery(orderBy string, windowSecs int, instance, instanceType, matcher string) (string, error) {
-	return buildAggregatedSummaryQuery(orderBy, windowSecs, instanceType, summarySelector(instance, instanceType, matcher), "sql_digest, plan_digest")
+	return buildTypedSummaryQuery(orderBy, windowSecs, instance, instanceType, matcher, "sql_digest, plan_digest")
 }
 
 // buildTotalSummaryQuery returns a label-less range query summing the orderBy metric over
 // every series of the instance, selected digests or not.
 func buildTotalSummaryQuery(orderBy string, windowSecs int, instance, instanceType string) (string, error) {
-	return buildAggregatedSummaryQuery(orderBy, windowSecs, instanceType, summarySelector(instance, instanceType, ""), "")
+	return buildTypedSummaryQuery(orderBy, windowSecs, instance, instanceType, "", "")
 }
 
 // buildTopOthersQuery returns the label-less query aggregating every digest not in
@@ -1053,7 +1197,7 @@ func buildTopOthersQuery(orderBy string, windowSecs int, instance, instanceType 
 	if len(topDigests) == 0 {
 		return buildTotalSummaryQuery(orderBy, windowSecs, instance, instanceType)
 	}
-	return buildAggregatedSummaryQuery(orderBy, windowSecs, instanceType, summarySelector(instance, instanceType, ", sql_digest!~"+sqlDigestRegexp(topDigests)), "")
+	return buildTypedSummaryQuery(orderBy, windowSecs, instance, instanceType, ", sql_digest!~"+sqlDigestRegexp(topDigests), "")
 }
 
 // fetchTopSummarySeries fetches the timeline series of the selected digests plus one
