@@ -1,7 +1,7 @@
 package jeprof
 
 import (
-	"bytes"
+	"context"
 	_ "embed"
 	"fmt"
 	"io"
@@ -9,7 +9,8 @@ import (
 	"os/exec"
 	"strings"
 
-	graphviz "github.com/goccy/go-graphviz"
+	"github.com/pingcap/ng-monitoring/component/conprof/internal/svg"
+
 	"github.com/prometheus/common/config"
 )
 
@@ -56,43 +57,44 @@ func FetchRaw(url string, cfg config.HTTPClientConfig) ([]byte, error) {
 }
 
 func ConvertToSVG(data []byte) ([]byte, error) {
+	return ConvertToSVGContext(context.Background(), data)
+}
+
+// ConvertToSVGContext allows cancellation during DOT generation and while
+// waiting for Graphviz.
+func ConvertToSVGContext(ctx context.Context, data []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dot, err := convertToDot(ctx, data)
+	if err != nil {
+		return nil, err
+	}
+	return svg.Render(ctx, dot)
+}
+
+func convertToDot(ctx context.Context, data []byte) ([]byte, error) {
 	f, err := os.CreateTemp("", "prof")
 	if err != nil {
 		return nil, err
 	}
 	defer os.Remove(f.Name())
-	_, err = f.Write(data)
-	if err != nil {
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
 		return nil, err
 	}
 
-	cmd := exec.Command("perl", "/dev/stdin", "--dot", f.Name()) //nolint:gosec
+	cmd := exec.CommandContext(ctx, "perl", "/dev/stdin", "--dot", f.Name()) //nolint:gosec
 	cmd.Stdin = strings.NewReader(jeprof)
 	cmd.Env = prepareJeprofEnv()
 	dotContent, err := cmd.Output()
-	if err != nil {
-		return nil, err
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	svgContent, err := convertDotToSVG(dotContent)
-	if err != nil {
-		return nil, err
-	}
-	return svgContent, nil
-}
-
-func convertDotToSVG(dotData []byte) ([]byte, error) {
-	g := graphviz.New()
-	graph, err := graphviz.ParseBytes(dotData)
-	if err != nil {
-		return nil, err
-	}
-
-	buf := bytes.NewBuffer(nil)
-	err = g.Render(graph, graphviz.SVG, buf)
-	if err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return dotContent, err
 }
 
 func ConvertToText(data []byte) ([]byte, error) {
