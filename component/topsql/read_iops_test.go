@@ -44,7 +44,7 @@ func (s *testTopSQLSuite) TestDashboardReadIOPS() {
 			RecordOneof: &rsmetering.ResourceUsageRecord_RegionRecord{RegionRecord: &rsmetering.RegionRecord{RegionId: uint64(row.id), Items: values}},
 		}, nil))
 	}
-	vmstorage.Storage.DebugFlush()
+	vmstorage.DebugFlush()
 
 	router := gin.New()
 	service.NewService(s.dq).HTTPService(router.Group("/topsql"))
