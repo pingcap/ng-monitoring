@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pingcap/ng-monitoring/component/topsql/query"
@@ -28,6 +29,7 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 	} {
 		s.Run(tc.order+"-"+tc.instanceType, func() {
 			instance := "incremental-" + tc.order + "-" + tc.instanceType
+			var mu sync.Mutex
 			line := func(metric, sql, plan, table string, offset, value int) string {
 				return fmt.Sprintf("%s{instance=%q,instance_type=%q,sql_digest=%q,plan_digest=%q,table=%q} %d %d\n", metric, instance, tc.instanceType, sql, plan, table, value, (testBaseTs+uint64(offset))*1000)
 			}
@@ -40,7 +42,7 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 				line(tc.out, "aa", "22", "t1", 0, 11) +
 				line(tc.in, "bb", "11", "t1", 0, 2) +
 				line(tc.out, "bb", "11", "t1", 0, 2) +
-				line(tc.in, "", "", "", 0, 2))
+				line(tc.in, "", "", "", 0, 200)) // Native Other outranks every SQL.
 			mainQueries := 0
 			var mainExpressions []string
 			dq := query.NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
@@ -53,10 +55,12 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 				}
 				timeseries.SelectHandler(w, r)
 				if main {
+					trace := w.(*utils.ResponseWriter).Body.String()
+					mu.Lock()
 					mainQueries++
 					mainExpressions = append(mainExpressions, expr)
-					trace := w.(*utils.ResponseWriter).Body.String()
 					s.GreaterOrEqual(strings.Count(trace, "with incremental aggregation sum()"), 2, "both metric scans must aggregate incrementally: %s", trace)
+					mu.Unlock()
 				}
 			}, s.docDB)
 			var items []query.SummaryItem
@@ -72,7 +76,7 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 				}
 				return item.LogicalIoBytes
 			}
-			s.Equal(uint64(6), usage(items[0]))
+			s.Equal(uint64(204), usage(items[0]))
 			s.Equal(uint64(126), usage(items[1]))
 			s.Require().Len(items[1].Plans, 2)
 			for _, plan := range items[1].Plans {
@@ -110,11 +114,18 @@ func (s *testTopSQLSuite) TestSummaryCompositeIncrementalAggregation() {
 }
 
 func (s *testTopSQLSuite) importSummarySamples(lines string) {
+	s.Require().NoError(writeSummarySamples(lines))
+}
+
+func writeSummarySamples(lines string) error {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/import/prometheus", strings.NewReader(lines))
 	w := httptest.NewRecorder()
 	timeseries.InsertHandler(w, req)
-	s.Require().Equal(http.StatusNoContent, w.Code, w.Body.String())
+	if w.Code != http.StatusNoContent {
+		return fmt.Errorf("sample import returned HTTP %d: %s", w.Code, w.Body.String())
+	}
 	vmstorage.DebugFlush()
+	return nil
 }
 
 func (s *testTopSQLSuite) TestSummaryUnlimitedTableAggregation() {

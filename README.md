@@ -58,10 +58,20 @@ $ cat config/config.toml.example
 
 For `top > 0`, Summary ranks SQL digests by cumulative usage in the embedded
 VictoriaMetrics engine, then fetches the selected SQL/plan curves and an Other
-aggregate. Different table series for the same SQL/plan are summed. Network and
+aggregate. Different table series for the same SQL/plan are summed. Subsequent
+curve queries run before auxiliary metrics. Independent reads within each stage
+share half of VM’s configured `search.maxConcurrentRequests` across requests, rounded down
+and bounded to one through six slots. Each request also keeps its own fan-out limit. After contention for VM memory
+or query slots, unfinished reads retry once serially within the caller's budget. Network and
 logical IO summaries count a missing input/output or read/write side as zero.
 Large selections are batched to fit the query length limit; an oversized Other
 filter uses the overall total minus the selected totals.
+
+By Query checks the low-cardinality `instance` topology series for the requested
+address and historical interval. When only the requested type is registered,
+VM can scan by address and filter the grouped results by type. Missing, ambiguous
+or unavailable topology uses an exact storage type filter from the first read.
+The result filter also isolates samples arriving ahead of topology updates.
 
 Ranking and subsequent reads do not share a snapshot. The selected SQL set stays
 fixed for a request, while late samples can change its curves, plans, and Other.

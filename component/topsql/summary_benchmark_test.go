@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,13 +71,13 @@ func BenchmarkSummaryFanout(b *testing.B) {
 	dq := query.NewDefaultQuery(func(w http.ResponseWriter, r *http.Request) {
 		timeseries.SelectHandler(w, r)
 		// Read the existing VM buffer size without copying or re-decoding it.
-		returnedBytes += int64(w.(*utils.ResponseWriter).Body.Len())
+		atomic.AddInt64(&returnedBytes, int64(w.(*utils.ResponseWriter).Body.Len()))
 	}, summaryBenchmarkMeta{})
 	for _, orderBy := range []string{query.OrderByCPU, query.OrderByNetwork, query.OrderByLogicalIO} {
 		b.Run(orderBy, func(b *testing.B) {
 			for _, top := range []int{5, 100, 101, 150, 200} {
 				b.Run(fmt.Sprintf("top%d", top), func(b *testing.B) {
-					returnedBytes = 0
+					atomic.StoreInt64(&returnedBytes, 0)
 					b.ReportAllocs()
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
@@ -86,7 +87,7 @@ func BenchmarkSummaryFanout(b *testing.B) {
 						}
 					}
 					b.StopTimer()
-					b.ReportMetric(float64(returnedBytes)/float64(b.N), "VM-JSON-B/op")
+					b.ReportMetric(float64(atomic.LoadInt64(&returnedBytes))/float64(b.N), "VM-JSON-B/op")
 				})
 			}
 		})
