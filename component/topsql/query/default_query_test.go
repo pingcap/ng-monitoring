@@ -599,6 +599,53 @@ func TestSplitTopSQLDigestsLimitsExpressionConstruction(t *testing.T) {
 	t.Logf("digests=%d batches=%d expression_builds=%d", len(digests), len(batches), builds)
 }
 
+func TestSplitTopSQLDigestsBoundsCandidateBytes(t *testing.T) {
+	// Counting builds alone misses searches that repeatedly build a matcher
+	// for half of all remaining digests, even when a batch holds only a few.
+	digests := make([]string, 10000)
+	for i := range digests {
+		digests[i] = digestLabel(i)
+	}
+	var candidateBytes int
+	batches, err := splitTopSQLDigests(digests, func(matcher string) (string, error) {
+		candidateBytes += len(matcher)
+		return buildTopSummaryBatchQuery(OrderByCPU, 6, "instance", "tikv", matcher)
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, batches)
+	// A 15 KiB query holds fewer than 256 64-byte digests. Allow a
+	// single-digest check and eight binary search probes per batch.
+	require.LessOrEqual(t, candidateBytes, len(batches)*9*maxTSDBQueryBytes)
+}
+
+func TestSplitTopSQLDigestsMatchesGreedyPartition(t *testing.T) {
+	digests := make([]string, 300)
+	for i := range digests {
+		digests[i] = digestLabel(i) + strings.Repeat("a|b.中", i%7)
+	}
+	for _, order := range []string{OrderByCPU, OrderByNetwork} {
+		build := func(matcher string) (string, error) {
+			return buildTopSummaryBatchQuery(order, 60, "instance", "tikv", matcher)
+		}
+		// Try each complete expression in order, including all escaping and
+		// repeated matchers, independently of the search bounds.
+		var want [][]string
+		start := 0
+		for end := 1; end <= len(digests); end++ {
+			q, err := build(", sql_digest=~" + sqlDigestRegexp(digests[start:end]))
+			require.NoError(t, err)
+			if len(q) > maxTSDBQueryBytes {
+				want = append(want, digests[start:end-1])
+				start = end - 1
+			}
+		}
+		want = append(want, digests[start:])
+		got, err := splitTopSQLDigests(digests, build)
+		require.NoError(t, err)
+		require.Equal(t, want, got, order)
+	}
+}
+
 func TestSubtractSelectedTotalZero(t *testing.T) {
 	other, err := subtractSelectedTotal(10, 10)
 	require.NoError(t, err)
