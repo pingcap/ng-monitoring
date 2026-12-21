@@ -186,6 +186,198 @@ func (dq *DefaultQuery) SummaryBy(startSecs, endSecs, windowSecs, top int, insta
 	return nil
 }
 
+<<<<<<< HEAD
+=======
+const maxSummaryQueryConcurrency = 6
+
+var summaryAuxMetrics = [...]string{
+	store.MetricNameSQLDurationSum,
+	store.MetricNameSQLDurationCount,
+	store.MetricNameSQLExecCount,
+	store.MetricNameReadRow,
+	store.MetricNameReadIndex,
+}
+
+func summaryQueryConcurrency() int {
+	return min(maxSummaryQueryConcurrency, max(1, runtime.GOMAXPROCS(0)))
+}
+
+// NGM constructs its query readers after vmselect.Init has sized the VM queue.
+var sharedSummarySlots = sync.OnceValue(func() chan struct{} {
+	return newSummarySlots(flag.CommandLine)
+})
+
+// summaryQueueWaitTimeout bounds how long a request waits for its first
+// summary slot once every slot is busy. It mirrors VM's own admission wait —
+// min(search.maxQueryDuration, search.maxQueueDuration) — so both queues share
+// one limit, and a caller that set no deadline cannot pile up here without
+// bound. There is deliberately no separate option for it.
+var summaryQueueWaitTimeout = sync.OnceValue(func() time.Duration {
+	return newSummaryQueueWaitTimeout(flag.CommandLine)
+})
+
+func newSummaryQueueWaitTimeout(flags *flag.FlagSet) time.Duration {
+	const fallback = 10 * time.Second
+	wait := fallback
+	if f := flags.Lookup("search.maxQueueDuration"); f != nil {
+		if d, err := time.ParseDuration(f.Value.String()); err == nil && d >= 0 {
+			wait = d
+		}
+	}
+	// VM caps its admission wait at the request's query duration, so a
+	// lowered -search.maxQueryDuration must shorten this wait as well.
+	if f := flags.Lookup("search.maxQueryDuration"); f != nil {
+		if d, err := time.ParseDuration(f.Value.String()); err == nil && d >= 0 && d < wait {
+			wait = d
+		}
+	}
+	return wait
+}
+
+// summaryQueueTimer is a seam for tests to arm an already-fired timer.
+var summaryQueueTimer = time.NewTimer
+
+func newSummarySlots(flags *flag.FlagSet) chan struct{} {
+	limit := 1
+	if f := flags.Lookup("search.maxConcurrentRequests"); f != nil {
+		if n, err := strconv.Atoi(f.Value.String()); err == nil {
+			limit = max(1, min(6, n/2))
+		}
+	}
+	return make(chan struct{}, limit)
+}
+
+func runSummaryTask(ctx context.Context, task func(context.Context) error) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			log.Error("Top SQL query worker panicked", zap.Any("panic", v), zap.Stack("stack"))
+			err = errors.New("Top SQL query worker panicked")
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return task(ctx)
+}
+
+func summaryVMContention(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "total available memory for concurrent requests:") ||
+		strings.Contains(msg, "since -search.maxConcurrentRequests=")
+}
+
+// A failed VM admission can be retried after concurrent reads drain. Tasks
+// publish independent results and must tolerate a second attempt.
+func runBoundedTasks(ctx context.Context, summarySlots chan struct{}, limit int, tasks []func(context.Context) error) error {
+	if len(tasks) == 0 {
+		return ctx.Err()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case summarySlots <- struct{}{}:
+	default:
+		// Every slot is busy. Bound the NGM-side queue wait by the same
+		// admission wait VM applies to its own request queue: without
+		// this, a request whose caller set no deadline waits here
+		// indefinitely and the queue only drains when clients or proxies
+		// give up first. The timer exists only while this request is
+		// actually queued.
+		wait := summaryQueueWaitTimeout()
+		timer := summaryQueueTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+			// Prefer the caller's error when cancellation races the timer:
+			// select gives neither ready case priority.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return fmt.Errorf("topsql summary query queue wait timeout after %s; the summary query slots are all busy", wait)
+		case summarySlots <- struct{}{}:
+			timer.Stop()
+		}
+	}
+	defer func() { <-summarySlots }()
+	workers := 1
+reserve:
+	for workers < min(limit, len(tasks)) {
+		select {
+		case summarySlots <- struct{}{}:
+			workers++
+		default:
+			break reserve
+		}
+	}
+	runSerial := func(task func(context.Context) error, firstAttempt bool) error {
+		err := runSummaryTask(ctx, task)
+		if firstAttempt && err != nil && summaryVMContention(err) {
+			return runSummaryTask(ctx, task)
+		}
+		return err
+	}
+	if workers == 1 {
+		for _, task := range tasks {
+			if err := runSerial(task, true); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	taskCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var nextIdx atomic.Int64
+	var firstErr error
+	var errOnce sync.Once
+	completed := make([]bool, len(tasks))
+	worker := func() {
+		for taskCtx.Err() == nil {
+			idx := int(nextIdx.Add(1) - 1)
+			if idx >= len(tasks) {
+				return
+			}
+			if err := runSummaryTask(taskCtx, tasks[idx]); err != nil {
+				if !summaryVMContention(err) {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+				}
+				return
+			}
+			completed[idx] = true
+		}
+	}
+	var wg sync.WaitGroup
+	for i := 1; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-summarySlots }()
+			worker()
+		}()
+	}
+	worker()
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	// Workers claim indices in order. After they drain, an unfinished task
+	// below this boundary already used its first attempt.
+	claimed := int(nextIdx.Load())
+	for i, done := range completed {
+		if !done {
+			if err := runSerial(tasks[i], i >= claimed); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+>>>>>>> 0493b05 (topsql: bound summary queue wait with VM's queue timeout (#418))
 func (dq *DefaultQuery) Summary(ctx context.Context, startSecs, endSecs, windowSecs, top int, instance, instanceType string, fill *[]SummaryItem, orderBy string) error {
 	if err := ctx.Err(); err != nil {
 		return err
