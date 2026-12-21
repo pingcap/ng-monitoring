@@ -22,8 +22,11 @@ const (
 // Note: empty string is preserved, so callers can apply their own defaults.
 func NormalizeOrderBy(orderBy string) string {
 	orderBy = strings.ToLower(strings.TrimSpace(orderBy))
-	if orderBy == "logicalio" {
+	switch orderBy {
+	case "logicalio":
 		return OrderByLogicalIO
+	case "rocksdb_block_read": // Read IOPS in TiDB Dashboard.
+		return OrderByBlockRead
 	}
 	return orderBy
 }
