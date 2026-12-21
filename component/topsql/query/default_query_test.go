@@ -23,6 +23,7 @@ func TestNormalizeOrderBy(t *testing.T) {
 		{"LOGICAL_READ", OrderByLogicalRead},
 		{"logical_write", OrderByLogicalWrite},
 		{"BLOCK_READ", OrderByBlockRead},
+		{" RocksDB_Block_Read ", OrderByBlockRead},
 	}
 
 	for _, testCase := range testCases {
