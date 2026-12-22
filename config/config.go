@@ -98,8 +98,9 @@ type Subscriber = chan GetLatestConfig
 type GetLatestConfig = func() Config
 
 var (
-	globalConfigMutex sync.Mutex
-	globalConfig      = defaultConfig
+	globalConfigMutex                 sync.Mutex
+	globalConfig                      = defaultConfig
+	invalidPersistedContinueProfiling bool
 
 	subscribersMutex        sync.Mutex
 	configChangeSubscribers []Subscriber
@@ -149,8 +150,23 @@ func GetGlobalConfig() (res Config) {
 func StoreGlobalConfig(config Config) {
 	globalConfigMutex.Lock()
 	globalConfig = config
+	invalidPersistedContinueProfiling = false
 	globalConfigMutex.Unlock()
 	notifyConfigChange()
+}
+
+// HasInvalidPersistedContinueProfiling reports whether startup config loading found an invalid persisted continuous_profiling record.
+func HasInvalidPersistedContinueProfiling() bool {
+	globalConfigMutex.Lock()
+	invalid := invalidPersistedContinueProfiling
+	globalConfigMutex.Unlock()
+	return invalid
+}
+
+func clearInvalidPersistedContinueProfiling() {
+	globalConfigMutex.Lock()
+	invalidPersistedContinueProfiling = false
+	globalConfigMutex.Unlock()
 }
 
 // UpdateGlobalConfig accesses an update function to update the global config
@@ -509,11 +525,16 @@ func validDurationSeconds(seconds, maxSeconds int) bool {
 	return seconds > 0 && seconds <= maxSeconds
 }
 
+// ValidDataRetention reports whether DataRetentionSeconds is positive and within maxDataRetentionSeconds.
+func (c ContinueProfilingConfig) ValidDataRetention() bool {
+	return validDurationSeconds(c.DataRetentionSeconds, maxDataRetentionSeconds)
+}
+
 func (c ContinueProfilingConfig) Valid() bool {
 	if !validDurationSeconds(c.ProfileSeconds, maxProfileSeconds) ||
 		!validDurationSeconds(c.IntervalSeconds, maxIntervalSeconds) ||
 		!validDurationSeconds(c.TimeoutSeconds, maxTimeoutSeconds) ||
-		!validDurationSeconds(c.DataRetentionSeconds, maxDataRetentionSeconds) {
+		!c.ValidDataRetention() {
 		return false
 	}
 	if c.ProfileSeconds > c.IntervalSeconds ||
