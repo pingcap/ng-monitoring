@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"sort"
-	"sync"
 
 	"github.com/pingcap/ng-monitoring/database/docdb"
 
@@ -84,18 +83,7 @@ func handleModifyConfig(c *gin.Context, docDB docdb.DocDB) error {
 	return nil
 }
 
-// Serialize only profiling writers through the save. Config readers and
-// unrelated updates never wait for disk I/O on the global config mutex.
-var profilingWriteMu sync.Mutex
-
 func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB docdb.DocDB, c *gin.Context) (err error) {
-	profilingWriteMu.Lock()
-	defer profilingWriteMu.Unlock()
-	if err := c.Request.Context().Err(); err != nil {
-		return err
-	}
-
-	var newCfg ContinueProfilingConfig
 	UpdateGlobalConfig(func(curCfg Config) (res Config) {
 		res = curCfg
 		var current []byte
@@ -126,6 +114,7 @@ func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB
 		if err != nil {
 			return
 		}
+		var newCfg ContinueProfilingConfig
 		err = json.NewDecoder(bytes.NewReader(data)).Decode(&newCfg)
 		if err != nil {
 			return
@@ -145,7 +134,7 @@ func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB
 
 	// After publication, a client disconnect must not cancel persistence.
 	c.Set("ngm.config.result", "published_save_unknown")
-	if err := saveConfigIntoStorage(docDB, newCfg); err != nil {
+	if err := saveConfigIntoStorage(docDB); err != nil {
 		c.Set("ngm.config.result", "published_save_failed")
 		return err
 	}

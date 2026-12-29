@@ -160,6 +160,10 @@ for HTTP, the monitoring endpoints and etcd. This change does not add encryption
   download profiles from an upgraded NGM. A client with just the topology
   token can read but gets 403 on configuration changes. Move scripts that
   change settings to Dashboard's authenticated JSON endpoint.
+  After switching NGM, allow Dashboard's five-second discovery cache to
+  expire before checking reads. A request using stale credentials may
+  return 502 and invalidate the cache. Check the live settings before
+  repeating a configuration change.
 - The trust boundary includes PD's etcd. Restrict the prefix
   `/ng-monitoring/config-writes/` to trusted services. Dashboard needs lease
   creation and put access. NGM needs read and delete access. Check any custom

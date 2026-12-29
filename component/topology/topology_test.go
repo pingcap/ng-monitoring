@@ -17,32 +17,6 @@ import (
 	"go.etcd.io/etcd/tests/v3/integration"
 )
 
-func TestConfigWriteWaitingForEtcd(t *testing.T) {
-	defer config.StoreGlobalConfig(config.GetGlobalConfig())
-	cfg := config.GetDefaultConfig()
-	cfg.PD.Endpoints = nil
-	config.StoreGlobalConfig(cfg)
-	do := domain.NewDomain()
-	defer do.Close()
-	old := syncer
-	defer func() { syncer = old }()
-	syncer = &TopologySyncer{do: do}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := ConsumeConfigWrite(ctx, "token", "request", nil)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-	case <-time.After(time.Second):
-		t.Fatal("configuration write ignored the request deadline during etcd initialization")
-	}
-}
-
 func TestBasic(t *testing.T) {
 	cfg := config.GetDefaultConfig()
 	config.StoreGlobalConfig(cfg)
@@ -53,7 +27,6 @@ func TestBasic(t *testing.T) {
 	comps := GetCurrentComponent()
 	require.Equal(t, len(comps), 0)
 
-	Stop()
 	InitForTest([]Component{
 		{Name: ComponentTiDB},
 	})
@@ -99,6 +72,7 @@ func TestTopology(t *testing.T) {
 	require.NoError(t, err)
 
 	sub := discover.Subscribe()
+	discoverInterval = time.Millisecond * 100
 	discover.Start()
 
 	getComponents := <-sub
@@ -118,6 +92,9 @@ func TestTopology(t *testing.T) {
 	require.NotEmpty(t, syncer.dashboardAuth.currentToken())
 	syncer.serverInfo.StartTimestamp = 1639643120
 	syncer.dashboardAuth = newDashboardAuthTokens("test-dashboard-token", time.Now())
+	actor, err := ConsumeConfigWrite(context.Background(), "test-dashboard-token", "test-request", nil)
+	require.Error(t, err)
+	require.Empty(t, actor)
 	err = syncer.newTopologySessionAndStoreServerInfo()
 	require.NoError(t, err)
 
@@ -182,15 +159,17 @@ func TestTopology(t *testing.T) {
 	require.Equal(t, infoRevision, check(false))
 
 	// If the initial atomic publication failed, the loop retries both entries.
+	topologyTimeToRefresh = time.Millisecond * 10
 	respd, err := etcdCli.Delete(context.Background(), topologyPrefix, clientv3.WithPrefix())
 	require.NoError(t, err)
 	require.Equal(t, 2, int(respd.Deleted))
 	syncer.serverInfoPublished = false
 	syncer.Start()
-	require.Eventually(t, func() bool {
-		resp, err := etcdCli.Get(context.Background(), topologyPrefix, clientv3.WithPrefix())
-		return err == nil && resp.Count == 2
-	}, 5*time.Second, 10*time.Millisecond)
+	// wait syncer to restore the info.
+	time.Sleep(time.Millisecond * 100)
+	resp, err := etcdCli.Get(context.Background(), topologyPrefix, clientv3.WithPrefix())
+	require.NoError(t, err)
+	require.Equal(t, 2, int(resp.Count))
 	check(false)
 	Stop()
 

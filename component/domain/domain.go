@@ -2,7 +2,6 @@ package domain
 
 import (
 	"context"
-	"sync/atomic"
 
 	"github.com/pingcap/ng-monitoring/config"
 	"github.com/pingcap/ng-monitoring/utils"
@@ -14,7 +13,7 @@ import (
 type Domain struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
-	cm          atomic.Pointer[ClientMaintainer]
+	cm          *ClientMaintainer
 	cfgChangeCh config.Subscriber
 }
 
@@ -27,9 +26,9 @@ func NewDomain() *Domain {
 	do := &Domain{
 		ctx:         ctx,
 		cancel:      cancel,
+		cm:          NewClientMaintainer(),
 		cfgChangeCh: cfgSub,
 	}
-	do.cm.Store(NewClientMaintainer())
 	go utils.GoWithRecovery(func() {
 		do.start(curCfg)
 	}, nil)
@@ -45,27 +44,21 @@ func NewDomainForTest(pdCli *pdclient.APIClient, etcdCli *clientv3.Client) *Doma
 	do := &Domain{
 		ctx:         ctx,
 		cancel:      cancel,
+		cm:          NewClientMaintainer(),
 		cfgChangeCh: cfgSub,
 	}
-	cm := NewClientMaintainer()
-	cm.Init(curCfg.PD, pdCli, etcdCli)
-	do.cm.Store(cm)
+	do.cm.Init(curCfg.PD, pdCli, etcdCli)
 	return do
 }
 
 // WARN: call this function will blocked until successfully created PD client.
 func (do *Domain) GetPDClient() (*pdclient.APIClient, error) {
-	return do.cm.Load().GetPDClient(do.ctx)
+	return do.cm.GetPDClient(do.ctx)
 }
 
 // WARN: call this function will blocked until successfully created etcd client.
 func (do *Domain) GetEtcdClient() (*clientv3.Client, error) {
-	return do.GetEtcdClientContext(do.ctx)
-}
-
-// GetEtcdClientContext bounds the wait for a client during PD endpoint reload.
-func (do *Domain) GetEtcdClientContext(ctx context.Context) (*clientv3.Client, error) {
-	return do.cm.Load().GetEtcdClient(ctx)
+	return do.cm.GetEtcdClient(do.ctx)
 }
 
 func (do *Domain) start(cfg config.Config) {
@@ -88,25 +81,23 @@ func (do *Domain) start(cfg config.Config) {
 }
 
 func (do *Domain) createClientWithRetry(cfg config.Config) error {
-	cm := do.cm.Load()
-	if cm.IsInitialized() {
-		if !cm.NeedRecreateClient(cfg.PD) {
+	if do.cm.IsInitialized() {
+		if !do.cm.NeedRecreateClient(cfg.PD) {
 			return nil
 		}
-		cm.Close()
-		cm = NewClientMaintainer()
-		do.cm.Store(cm)
+		do.cm.Close()
+		do.cm = NewClientMaintainer()
 	}
 	pdCli, etcdCli, err := createClientWithRetry(do.ctx)
 	if err != nil {
 		return err
 	}
-	cm.Init(cfg.PD, pdCli, etcdCli)
+	do.cm.Init(cfg.PD, pdCli, etcdCli)
 	return nil
 }
 
 func (do *Domain) Close() {
-	do.cm.Load().Close()
+	do.cm.Close()
 	if do.cancel != nil {
 		do.cancel()
 	}

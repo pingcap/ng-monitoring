@@ -397,7 +397,7 @@ func TestConfigPersist(t *testing.T) {
 	cfg.ContinueProfiling.Enable = true
 	cfg.ContinueProfiling.IntervalSeconds = 100
 	StoreGlobalConfig(cfg)
-	err = saveConfigIntoStorage(db, cfg.ContinueProfiling)
+	err = saveConfigIntoStorage(db)
 	require.NoError(t, err)
 
 	defCfg := GetDefaultConfig()

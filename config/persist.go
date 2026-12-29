@@ -45,7 +45,9 @@ func LoadConfigFromStorage(ctx context.Context, db docdb.DocDB) error {
 	return err
 }
 
-func saveConfigIntoStorage(db docdb.DocDB, continuousProfilingCfg ContinueProfilingConfig) error {
+func saveConfigIntoStorage(db docdb.DocDB) error {
+	cfg := GetGlobalConfig()
+	continuousProfilingCfg := cfg.ContinueProfiling
 	data, err := json.Marshal(continuousProfilingCfg)
 	if err != nil {
 		return err

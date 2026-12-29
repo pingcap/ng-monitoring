@@ -176,7 +176,7 @@ func (s *MockPDHTTPServer) Setup(t *testing.T) {
 	router.HandleFunc("/pd/api/v1/stores", func(writer http.ResponseWriter, request *http.Request) {
 		resp := pdclient.GetStoresResponse{
 			Stores: []pdclient.GetStoresResponseStoresElem{
-				{Store: pdclient.GetStoresResponseStore{Address: "127.0.0.1:20160", ID: 1, Version: "v5.3.0", StatusAddress: "127.0.0.1:20180", StartTimestamp: time.Now().Unix(), StateName: "up"}},
+				{pdclient.GetStoresResponseStore{Address: "127.0.0.1:20160", ID: 1, Version: "v5.3.0", StatusAddress: "127.0.0.1:20180", StartTimestamp: time.Now().Unix(), StateName: "up"}},
 			},
 		}
 		s.writeJson(t, writer, resp)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/ng-monitoring/component/domain"
@@ -40,6 +41,7 @@ type TopologySyncer struct {
 	topologySession     *concurrency.Session
 	serverInfo          *ServerInfo
 	serverInfoPublished bool
+	grantClient         atomic.Pointer[clientv3.Client]
 	dashboardAuth       *dashboardAuthTokens
 	ctx                 context.Context
 	cancel              context.CancelFunc
@@ -159,6 +161,8 @@ func (s *TopologySyncer) storeServerAndTopologyInfo() error {
 	if err != nil {
 		return err
 	}
+	// Only consume grants through the client that published this capability.
+	s.grantClient.Store(etcdCli)
 	s.dashboardAuth.published(token, time.Now())
 	s.serverInfoPublished = true
 	return nil
