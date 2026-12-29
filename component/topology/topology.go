@@ -1,6 +1,13 @@
 package topology
 
 import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
+
 	"github.com/pingcap/ng-monitoring/component/domain"
 )
 
@@ -19,12 +26,43 @@ func Init(do *domain.Domain) error {
 	if err != nil {
 		return err
 	}
+	syncer.Start()
 	discover.Start()
 	return err
 }
 
-// StartPublishing is called only after the HTTPS listener is bound.
-func StartPublishing() { syncer.Start() }
+func GetDashboardAuthToken() string {
+	if syncer == nil || syncer.dashboardAuth == nil {
+		return ""
+	}
+	return syncer.dashboardAuth.currentToken()
+}
+
+// ValidateDashboardAuthToken checks the live credential set, including rotation grace.
+func ValidateDashboardAuthToken(token string) bool {
+	return syncer != nil && syncer.dashboardAuth != nil && syncer.dashboardAuth.valid(token, time.Now())
+}
+
+// ConsumeConfigWrite atomically consumes Dashboard's one-use authorization.
+// The digest binds the exact body to a request and this NGM token generation.
+// Neither the token nor the configuration is stored in the grant.
+func ConsumeConfigWrite(ctx context.Context, token, id string, body []byte) (string, error) {
+	client, err := syncer.do.GetEtcdClient()
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	defer cancel()
+	key := fmt.Sprintf("/ng-monitoring/config-writes/%x", sha256.Sum256([]byte(token+"\n"+id+"\n"+string(body))))
+	resp, err := client.Delete(ctx, key, clientv3.WithPrevKV())
+	if err != nil {
+		return "", err
+	}
+	if len(resp.PrevKvs) != 1 || resp.PrevKvs[0].Lease == 0 {
+		return "", nil
+	}
+	return string(resp.PrevKvs[0].Value), nil
+}
 
 func InitForTest(comps []Component) {
 	discover = &TopologyDiscoverer{}

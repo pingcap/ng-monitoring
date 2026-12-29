@@ -313,7 +313,7 @@ func querySingleProfileView(c *gin.Context) ([]byte, error) {
 		if param.DataFormat == meta.ProfileDataFormatSVG {
 			return jeprof.ConvertToSVGContext(c.Request.Context(), profileData)
 		} else if param.DataFormat == meta.ProfileDataFormatText {
-			return jeprof.ConvertToText(c.Request.Context(), profileData)
+			return jeprof.ConvertToText(profileData)
 		}
 	} else if param.DataFormat == meta.ProfileDataFormatSVG {
 		ctx := c.Request.Context()

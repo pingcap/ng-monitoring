@@ -264,8 +264,8 @@ type Go struct {
 }
 
 type HTTPConfig struct {
-	TLS                          ServerTLS `toml:"tls" json:"-"`
-	VictoriaMetricsAllowlistFile string    `toml:"victoria-metrics-allowlist-file" json:"victoria_metrics_allowlist_file"`
+	PProfTokenFile               string `toml:"pprof-token-file" json:"-"`
+	VictoriaMetricsAllowlistFile string `toml:"victoria-metrics-allowlist-file" json:"victoria_metrics_allowlist_file"`
 }
 
 type PD struct {
@@ -276,13 +276,7 @@ func (p *PD) valid() error {
 	if len(p.Endpoints) == 0 {
 		return fmt.Errorf("unexpected empty pd endpoints, please specify at least one, e.g. --pd.endpoints \"127.0.0.1:2379\"")
 	}
-	for _, addr := range p.Endpoints {
-		host, port, err := net.SplitHostPort(addr)
-		number, portErr := strconv.ParseUint(port, 10, 16)
-		if err != nil || host == "" || strings.ContainsAny(host, "/?#@ \t\r\n") || portErr != nil || number == 0 {
-			return fmt.Errorf("PD endpoints must use host:port without a URL scheme")
-		}
-	}
+
 	return nil
 }
 
@@ -399,9 +393,8 @@ func ReloadRoutine(ctx context.Context, configPath string) {
 			continue
 		}
 
-		newCfg.trimFiledSpace()
-		if newCfg.PD.valid() != nil {
-			log.Warn("invalid PD endpoints")
+		if len(newCfg.PD.Endpoints) == 0 {
+			log.Warn("unexpected empty PD endpoints")
 			continue
 		}
 
@@ -438,9 +431,7 @@ func (s *Security) GetTLSConfig() *tls.Config {
 	if s.SSLCA == "" || s.SSLCert == "" || s.SSLKey == "" {
 		return nil
 	}
-	if err := s.loadTLS(); err != nil {
-		log.Fatal("Failed to load certificates", zap.Error(err))
-	}
+	s.tlsConfig = buildTLSConfig(s.SSLCA, s.SSLKey, s.SSLCert)
 	return s.tlsConfig
 }
 
@@ -454,19 +445,17 @@ func (s *Security) GetHTTPClientConfig() commonconfig.HTTPClientConfig {
 	}
 }
 
-func (s *Security) loadTLS() error {
+func buildTLSConfig(caPath, keyPath, certPath string) *tls.Config {
 	tlsInfo := transport.TLSInfo{
-		TrustedCAFile: s.SSLCA,
-		KeyFile:       s.SSLKey,
-		CertFile:      s.SSLCert,
+		TrustedCAFile: caPath,
+		KeyFile:       keyPath,
+		CertFile:      certPath,
 	}
-	cfg, err := tlsInfo.ClientConfig()
+	tlsConfig, err := tlsInfo.ClientConfig()
 	if err != nil {
-		return err
+		log.Fatal("Failed to load certificates", zap.Error(err))
 	}
-	cfg.MinVersion = tls.VersionTLS12
-	s.tlsConfig = cfg
-	return nil
+	return tlsConfig
 }
 
 type TSDB struct {

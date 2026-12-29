@@ -46,6 +46,53 @@ func TestVictoriaMetricsAllowlist(t *testing.T) {
 	}
 }
 
+func TestRequireDashboardAuth(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	protected := router.Group("/protected")
+	expectedToken := "test-token"
+	protected.Use(requireDashboardAuth(func(token string) bool { return token == expectedToken }))
+	protected.GET("", successHandler)
+	router.GET("/public", successHandler)
+
+	require.Equal(t, http.StatusUnauthorized, performRequest(router, http.MethodGet, "/protected").Code)
+
+	request := httptest.NewRequest(http.MethodGet, "/protected", nil)
+	request.Header.Set(DashboardAuthHeader, "wrong-token")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	require.Equal(t, http.StatusUnauthorized, response.Code)
+
+	request = httptest.NewRequest(http.MethodGet, "/protected", nil)
+	request.Header.Set(DashboardAuthHeader, "test-token")
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	require.Equal(t, http.StatusNoContent, response.Code)
+
+	// Authentication must read the live validator instead of capturing the
+	// startup token. Replacement takes effect without rebuilding the router.
+	expectedToken = "replacement-token"
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	require.Equal(t, http.StatusUnauthorized, response.Code)
+	request.Header.Set(DashboardAuthHeader, expectedToken)
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	require.Equal(t, http.StatusNoContent, response.Code)
+
+	require.Equal(t, http.StatusNoContent, performRequest(router, http.MethodGet, "/public").Code)
+}
+
+func TestRequireDashboardAuthFailsClosed(t *testing.T) {
+	router := gin.New()
+	router.GET("/protected", requireDashboardAuth(nil), successHandler)
+	request := httptest.NewRequest(http.MethodGet, "/protected", nil)
+	request.Header.Set(DashboardAuthHeader, "any-token")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	require.Equal(t, http.StatusUnauthorized, response.Code)
+}
+
 func TestVictoriaMetricsRejectsUnlistedAPIs(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
@@ -98,19 +145,18 @@ func TestLoadVictoriaMetricsAllowlist(t *testing.T) {
 	fileName := filepath.Join(testDir, "allowlist.toml")
 	require.NoError(t, os.WriteFile(fileName, []byte(`
 routes = [
-  "GET /api/v1/export",
-  "post /api/v1/import",
-  "GET /prometheus/api/v1/query",
-  "POST /api/v1/write",
-  "GET /api/v1/export",
+  "GET /api/v1/extra",
+  "post /api/v1/other",
+  "GET /api/v1/extra",
+  "*",
 ]`), 0600))
 
 	allowlist, err := LoadVictoriaMetricsAllowlist(fileName)
 	require.NoError(t, err)
-
+	require.True(t, allowlist.AllowAll)
 	require.Equal(t, []VictoriaMetricsRoute{
-		{Method: http.MethodGet, Path: "/api/v1/export"},
-		{Method: http.MethodPost, Path: "/api/v1/import"},
+		{Method: http.MethodGet, Path: "/api/v1/extra"},
+		{Method: http.MethodPost, Path: "/api/v1/other"},
 	}, allowlist.Routes)
 }
 

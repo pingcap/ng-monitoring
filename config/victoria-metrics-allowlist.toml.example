@@ -1,6 +1,6 @@
-# Optional data routes for the configured monitoring identity.
-# Use an explicit method and path. Wildcards and storage administration
-# routes cause startup to fail. Built-in routes do not need to be repeated.
+# Optional data routes. Built-in rules remain active.
+# A legacy "*" enables only supported data extensions. Storage administration
+# and unknown paths return 404 even if explicitly listed.
 routes = [
   # "GET /api/v1/export",
   # "POST /api/v1/import/prometheus",

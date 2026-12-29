@@ -1,7 +1,6 @@
 package http
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"net"
@@ -23,12 +22,18 @@ import (
 	"go.uber.org/zap"
 )
 
-func ServeHTTP(cfg *config.Config, listener net.Listener, docDB docdb.DocDB, vmAllowlist VictoriaMetricsAllowlist) func() {
+var (
+	httpServer *http.Server = nil
+)
+
+const DashboardAuthHeader = "X-Ng-Monitoring-Dashboard-Token"
+
+func ServeHTTP(cfg *config.Config, listener net.Listener, docDB docdb.DocDB, vmAllowlist VictoriaMetricsAllowlist, validateDashboardToken func(string) bool, consume ConfigGrantConsumer) {
 	l := &cfg.Log
 	gin.SetMode(gin.ReleaseMode)
 	ng := gin.New()
 
-	var closer io.Closer
+	var err error
 	accessLog := io.Writer(os.Stdout)
 	if l.Path != "" {
 		logFileName := path.Join(l.Path, "service.log")
@@ -37,61 +42,80 @@ func ServeHTTP(cfg *config.Config, listener net.Listener, docDB docdb.DocDB, vmA
 			log.Fatal("Failed to open the log file", zap.String("filename", logFileName))
 		}
 		accessLog = rotateWriter
-		closer = rotateWriter
+		defer func() {
+			if err := rotateWriter.Close(); err != nil {
+				log.Warn("failed to close http access log writer", zap.Error(err))
+			}
+		}()
 	}
 	ng.Use(gin.LoggerWithConfig(gin.LoggerConfig{Output: accessLog, Formatter: func(p gin.LogFormatterParams) string {
-		// Queries may contain SQL or download credentials.
 		return fmt.Sprintf("%s %s %s %d %s\n", p.TimeStamp.UTC().Format(time.RFC3339), p.Method, p.Request.URL.EscapedPath(), p.StatusCode, p.Latency)
 	}}))
-	// Gin's default panic dump can contain the request or raw panic value.
 	ng.Use(gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, cause any) {
-		log.Error("NGM handler panic", zap.String("type", fmt.Sprintf("%T", cause)),
-			zap.String("method", c.Request.Method), zap.String("route", c.FullPath()),
-			zap.String("request_id", c.GetString(requestHeader)))
+		log.Error("NGM handler panic", zap.String("type", fmt.Sprintf("%T", cause)), zap.String("route", c.FullPath()))
 		c.AbortWithStatus(http.StatusInternalServerError)
 	}))
-	registerRoutes(ng, cfg.HTTP.TLS, docDB, vmAllowlist)
-	server := &http.Server{
+	registerRoutes(ng, docDB, vmAllowlist, validateDashboardToken, consume, cfg.HTTP.PProfTokenFile)
+	httpServer = &http.Server{
 		Handler:           ng,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	// Finish route and log setup before the caller advertises this listener.
-	go func() {
-		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			log.Fatal("failed to serve HTTPS", zap.Error(err))
-		}
-	}()
-	return func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := server.Shutdown(ctx); err != nil {
-			log.Warn("draining HTTPS", zap.Error(err))
-			_ = server.Close()
-		}
-		if closer != nil {
-			if err := closer.Close(); err != nil {
-				log.Warn("closing HTTP access log", zap.Error(err))
-			}
-		}
+	if err = httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
+		log.Warn("failed to serve http service", zap.Error(err))
 	}
 }
 
-func registerRoutes(ng *gin.Engine, roles config.ServerTLS, db docdb.DocDB, vm VictoriaMetricsAllowlist) {
-	ng.GET("/health", func(c *gin.Context) { c.JSON(http.StatusOK, Status{Health: true}) })
-	read := ng.Group("", requireClient(roles.Reader, false))
-	write := ng.Group("", requireClient(roles.Writer, true))
-	config.HTTPService(read.Group("/config"), write.Group("/config"), db)
-	topsql.HTTPService(read.Group("/topsql"))
-	conprofhttp.HTTPService(read.Group("/continuous_profiling"))
-	if roles.Diagnostic != "" {
-		pprof.RouteRegister(ng.Group("", requireClient(roles.Diagnostic, true)))
+func registerRoutes(ng *gin.Engine, docDB docdb.DocDB, vmAllowlist VictoriaMetricsAllowlist, validateDashboardToken func(string) bool, consume ConfigGrantConsumer, pprofTokenFile string) {
+	ng.Handle(http.MethodGet, "/health", func(g *gin.Context) {
+		g.JSON(http.StatusOK, Status{Health: true})
+	})
+
+	// The rotating topology token alone grants read access only.
+	dashboardOnly := ng.Group("")
+	dashboardOnly.Use(requireDashboardAuth(validateDashboardToken))
+	configGroup := dashboardOnly.Group("/config")
+	config.HTTPService(configGroup, ng.Group("/config", requireConfigWrite(validateDashboardToken, consume)), docDB)
+	topSQLGroup := dashboardOnly.Group("/topsql")
+	topsql.HTTPService(topSQLGroup)
+	if pprofTokenFile != "" {
+		pprof.RouteRegister(ng.Group("", requireLocalDiagnostic(pprofTokenFile)))
 	}
-	// Only subsequently registered monitoring routes use this credential.
-	ng.Use(requireClient(roles.Monitor, false))
-	ng.Any("/metrics", gin.WrapH(promhttp.Handler()))
-	registerVictoriaMetricsRoutes(ng, vm)
+
+	continuousProfilingGroup := dashboardOnly.Group("/continuous_profiling")
+	conprofhttp.HTTPService(continuousProfilingGroup)
+
+	promHandler := promhttp.Handler()
+	promGroup := ng.Group("/metrics")
+	promGroup.Any("", func(c *gin.Context) {
+		promHandler.ServeHTTP(c.Writer, c.Request)
+	})
+	registerVictoriaMetricsRoutes(ng, vmAllowlist)
+}
+
+func requireDashboardAuth(validateToken func(string) bool) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		providedToken := c.GetHeader(DashboardAuthHeader)
+		if providedToken == "" || validateToken == nil || !validateToken(providedToken) {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"status":  "error",
+				"message": "dashboard authentication required",
+			})
+			return
+		}
+		c.Next()
+	}
 }
 
 type Status struct {
 	Health bool `json:"health"`
+}
+
+func StopHTTP() {
+	if httpServer == nil {
+		return
+	}
+
+	log.Info("shutting down http server")
+	_ = httpServer.Close()
+	log.Info("http server is down")
 }

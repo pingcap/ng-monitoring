@@ -30,10 +30,8 @@ func TestConfig(t *testing.T) {
 	configFile := path.Join(path.Dir(localFile), "config.toml.example")
 	require.NoError(t, config.Load(configFile))
 	require.Equal(t, config.Address, "0.0.0.0:12020")
-	require.Equal(t, config.PD, PD{Endpoints: []string{"pd.example.internal:2379"}})
-	require.Equal(t, "dashboard-reader", config.HTTP.TLS.Reader)
-	require.Equal(t, "dashboard-writer", config.HTTP.TLS.Writer)
-	require.Empty(t, config.HTTP.TLS.Diagnostic)
+	require.Equal(t, config.PD, PD{Endpoints: []string{"0.0.0.0:2379"}})
+	require.Equal(t, HTTPConfig{}, config.HTTP)
 	require.Equal(t, config.Log, Log{Path: "log", Level: "INFO", MaxSize: 300, MaxDays: 0, MaxBackups: 10})
 	require.Equal(t, config.Storage, Storage{Path: "data", DocDBBackend: "sqlite", MetaRetentionSecs: 0})
 }

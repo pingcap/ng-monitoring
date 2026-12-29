@@ -50,9 +50,7 @@ type SubscriberController struct {
 }
 
 func NewSubscriberController(store store.Store) *SubscriberController {
-	// Topology and PD variables may arrive before the first config event.
-	// A scraper keeps the TLS configuration it was created with.
-	cfg := config.GetGlobalConfig()
+	cfg := config.GetDefaultConfig()
 	variable := pdvariable.DefaultPDVariable()
 	return &SubscriberController{
 		store:    store,

@@ -39,7 +39,7 @@ const (
 
 var (
 	version          = pflag.BoolP(nmVersion, "V", false, "print version information and exit")
-	listenAddr       = pflag.String(nmAddr, "", "TCP address to listen for HTTPS connections")
+	listenAddr       = pflag.String(nmAddr, "", "TCP address to listen for http connections")
 	pdEndpoints      = pflag.StringSlice(nmPdEndpoints, nil, "Addresses of PD instances within the TiDB cluster. Multiple addresses are separated by commas, e.g. --pd.endpoints 10.0.0.1:2379,10.0.0.2:2379")
 	logPath          = pflag.String(nmLogPath, "", "Log path of ng monitoring server")
 	storagePath      = pflag.String(nmStoragePath, "", "Storage path of ng monitoring server")
@@ -63,11 +63,6 @@ func main() {
 		stdlog.Fatalf("Failed to initialize config, err: %s", err.Error())
 	}
 
-	serverTLS, err := cfg.PrepareTLS()
-	if err != nil {
-		stdlog.Fatalf("Failed to initialize TLS: %v", err)
-	}
-	config.StoreGlobalConfig(*cfg)
 	if cfg.Go.GCPercent > 0 {
 		debug.SetGCPercent(cfg.Go.GCPercent)
 	}
@@ -78,10 +73,9 @@ func main() {
 	mustCreateDirs(cfg)
 	cfg.Log.InitDefaultLogger()
 	printer.PrintNGMInfo()
-	log.Info("NGM TLS enabled")
 
 	if err := os.MkdirAll(filepath.Join(cfg.Storage.Path, "tsdb"), 0700); err != nil {
-		stdlog.Fatal(err)
+		log.Fatal("Failed to create tsdb directory", zap.Error(err))
 	}
 	database.Init(cfg)
 	defer database.Stop()
@@ -120,6 +114,7 @@ func main() {
 	if err != nil {
 		log.Fatal("Failed to initialize topology", zap.Error(err))
 	}
+	defer topology.Stop()
 
 	pdvariable.Init(do)
 	defer pdvariable.Stop()
@@ -136,10 +131,8 @@ func main() {
 	}
 	defer conprof.Stop()
 
-	stopService := service.Init(cfg, docDB, serverTLS)
-	defer stopService()
-	topology.StartPublishing()
-	defer topology.Stop() // withdraw discovery before draining the listener
+	service.Init(cfg, docDB, topology.ValidateDashboardAuthToken, topology.ConsumeConfigWrite)
+	defer service.Stop()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

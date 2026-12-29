@@ -1,23 +1,26 @@
 # HTTP API
 
-Use a [read-only client certificate](../../docs/security/https.md).
+Use Dashboard's Continuous Profiling settings or its authenticated API for
+writes. `DASHBOARD_API` points to the Dashboard API root (normally
+`/dashboard/api`). Use private curl config files for authentication, with a
+Dashboard bearer token for the first example and the existing NGM read header
+for the direct read examples. Keep these credentials separate.
 
 ```shell
-ngm_read() {
-  curl --cacert "$NGM_CA" --cert "$NGM_READER_CERT" --key "$NGM_READER_KEY" "$@"
-}
-# get current config
-ngm_read https://ngm.example.internal:12020/config
+# Save a partial update through Dashboard with a write-capable account.
+curl --config "$DASHBOARD_CURL_CONFIG" -H 'Content-Type: application/json' \
+  -d '{"continuous_profiling":{"enable":false}}' \
+  "$DASHBOARD_API/continuous_profiling/config"
 
-# Modify configuration from Dashboard using an authorized write session.
-# See the HTTPS guide for the audit and certificate requirements.
+# Read directly from NGM using X-Ng-Monitoring-Dashboard-Token.
+curl --config "$NGM_CURL_CONFIG" "$NGM_URL/config"
 
 # estimate size profile data size
-ngm_read https://ngm.example.internal:12020/continuous_profiling/estimate_size\?days\=3
+curl --config "$NGM_CURL_CONFIG" "$NGM_URL/continuous_profiling/estimate_size?days=3"
 
 # query group profiles
 
-ngm_read "https://ngm.example.internal:12020/continuous_profiling/group_profiles?begin_time=1634836900&end_time=1654836910"
+curl --config "$NGM_CURL_CONFIG" "$NGM_URL/continuous_profiling/group_profiles?begin_time=1634836900&end_time=1654836910"
 [
     {
         "ts": 1634836900,
@@ -44,7 +47,7 @@ ngm_read "https://ngm.example.internal:12020/continuous_profiling/group_profiles
 ]
 
 # query group profile detail.
-ngm_read "https://ngm.example.internal:12020/continuous_profiling/group_profile/detail?ts=1634836910"
+curl --config "$NGM_CURL_CONFIG" "$NGM_URL/continuous_profiling/group_profile/detail?ts=1634836910"
 {
     "ts": 1634836910,
     "profile_duration_secs": 5,
@@ -81,17 +84,17 @@ ngm_read "https://ngm.example.internal:12020/continuous_profiling/group_profile/
 }
 
 # view single profile data
-ngm_read "https://ngm.example.internal:12020/continuous_profiling/single_profile/view?ts=1634836910&profile_type=profile&component=tidb&address=10.0.1.21:10080" > profile
+curl --config "$NGM_CURL_CONFIG" "$NGM_URL/continuous_profiling/single_profile/view?ts=1634836910&profile_type=profile&component=tidb&address=10.0.1.21:10080" > profile
 
 # view single profile data and specify data type
-ngm_read "https://ngm.example.internal:12020/continuous_profiling/single_profile/view?ts=1635480630&profile_type=profile&component=tidb&address=10.0.1.21:10080&data_format=protobuf"  > profile
+curl --config "$NGM_CURL_CONFIG" "$NGM_URL/continuous_profiling/single_profile/view?ts=1635480630&profile_type=profile&component=tidb&address=10.0.1.21:10080&data_format=protobuf"  > profile
 
 # Download profile
-ngm_read "https://ngm.example.internal:12020/continuous_profiling/download?ts=1634836910" > d.zip
+curl --config "$NGM_CURL_CONFIG" "$NGM_URL/continuous_profiling/download?ts=1634836910" > d.zip
 
 # Download profile data and specify data type
-ngm_read "https://ngm.example.internal:12020/continuous_profiling/download?ts=1635480630&data_format=protobuf" > d.zip
+curl --config "$NGM_CURL_CONFIG" "$NGM_URL/continuous_profiling/download?ts=1635480630&data_format=protobuf" > d.zip
 
 # Download single profile data by specify target
-ngm_read "https://ngm.example.internal:12020/continuous_profiling/download?ts=1639733820&profile_type=profile&component=pd&address=10.0.1.11:21379&data_format=protobuf" > profile.zip
+curl --config "$NGM_CURL_CONFIG" "$NGM_URL/continuous_profiling/download?ts=1639733820&profile_type=profile&component=pd&address=10.0.1.11:21379&data_format=protobuf" > profile.zip
 ```

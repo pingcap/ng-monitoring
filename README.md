@@ -11,7 +11,7 @@ make
 ```shell
 $ bin/ng-monitoring-server --help
   Usage of bin/ng-monitoring-server:
-        --address string             TCP address to listen for HTTPS connections
+        --address string             TCP address to listen for http connections
         --advertise-address string   tidb server advertise IP
         --config string              config file path
         --log.path string            Log path of ng monitoring server
@@ -22,12 +22,70 @@ $ bin/ng-monitoring-server --help
 pflag: help requested
 ```
 
-## Configure HTTPS before startup
+## Config Example
 
-Copy [the configuration template](config/config.toml.example) and supply your
-own addresses and certificates. Read the [migration steps](docs/security/https.md)
-before upgrading an existing deployment. The server requires inbound HTTPS and
-outbound cluster TLS. A deployment using plaintext needs preparation first.
+```shell
+$ cat config/config.toml.example
+  # NG Monitoring Server Configuration.
+  
+  # Server address.
+  address = "0.0.0.0:12020"
+  
+  advertise-address = "0.0.0.0:12020"
+  
+  [log]
+  # Log path
+  # When set, the following log files are written under this directory:
+  # - ng.log
+  # - service.log
+  # - tsdb.log
+  # - docdb.log (only when docdb-backend is not "sqlite")
+  #
+  # Example:
+  #   path = "/var/log/ng-monitoring"
+  #   => /var/log/ng-monitoring/ng.log
+  #   => /var/log/ng-monitoring/service.log
+  #   => /var/log/ng-monitoring/tsdb.log
+  #   => /var/log/ng-monitoring/docdb.log (only when docdb-backend is not "sqlite")
+  #
+  # When unset:
+  # - ng.log is written to stdout
+  # - service.log is written to stdout
+  # - tsdb.log is written to <storage.path>/tsdb-log/tsdb.log
+  # - docdb.log is written to ./docdb-log/docdb.log (only when docdb-backend is not "sqlite")
+  #
+  # Example when unset, storage.path = "data", and docdb-backend = "sqlite":
+  # - ng.log => stdout
+  # - service.log => stdout
+  # - tsdb.log => data/tsdb-log/tsdb.log
+  # - docdb.log => not generated
+  path = "log"
+  
+  # Log level: DEBUG, INFO, WARN, ERROR
+  level = "INFO"
+
+  # Max size per log file in MB before rotation
+  max-size = 300
+
+  # Max age in days for rotated logs. 0 means never delete by age
+  max-days = 0
+
+  # Maximum number of rotated log files to keep
+  max-backups = 10
+  
+  [pd]
+  # Addresses of PD instances within the TiDB cluster. Multiple addresses are separated by commas, e.g. ["10.0.0.1:2379","10.0.0.2:2379"]
+  endpoints = ["0.0.0.0:2379"]
+  
+  [storage]
+  # Storage path of ng monitoring server
+  path = "data"
+  
+  [security]
+  ca-path = ""
+  cert-path = ""
+  key-path = ""
+```
 
 ## Top SQL By Query
 
@@ -70,15 +128,49 @@ before NGM can stop processing its result.
 ## Reload Config
 
 ```shell
-$ bin/ng-monitoring-server --config /etc/ngm/config.toml
+$ bin/ng-monitoring-server --config config/config.toml.example
 
 # Another shell session
 $ pkill -SIGHUP ng-monitoring-server
 ```
 
-SIGHUP updates PD endpoints only. Restart to apply changes to certificates,
-client identities or VictoriaMetrics routes.
+## Dashboard Authentication Token
+
+The Dashboard bearer token rotates automatically every 24 hours after successful
+topology publication, with a five-minute overlap for the previous token. See the
+[rotation and emergency revocation procedure](docs/security/dashboard-token-rotation.md)
+for publication-failure behavior and restart verification. Reloading configuration
+does not revoke the current token.
 
 <!-- VERSION_PLACEHOLDER: v8.1.0-alpha -->
 
 <!-- VERSION_PLACEHOLDER: v8.2.0-alpha -->
+
+## Configuration access
+
+Upgrade Dashboard (including embedded copies in PD) before NGM. Roll back NGM
+first. No new TLS settings are required. Keep the existing network protections
+for HTTP, the monitoring endpoints and etcd. This change does not add encryption.
+
+- Dashboard checks the user's write privilege before issuing a 30-second
+  grant for one configuration POST. NGM consumes it atomically. Queries,
+  downloads and scrapes use no grants. See [the API examples](component/conprof/README.md).
+- Older Dashboard versions and scripts with only the topology token can read
+  data but receive 403 on configuration changes. Move writes to Dashboard.
+- The trust boundary includes PD's etcd. Restrict the prefix
+  `/ng-monitoring/config-writes/` to trusted services. Dashboard needs lease
+  creation and put access. NGM needs read and delete access. Check any custom
+  ACLs before deployment. An unavailable authorization service blocks writes.
+  Correlate logs by `request_id`. On a persistence error, check both the live
+  value and the saved value before retrying.
+- NGM's own pprof is disabled by default. To use it locally, set
+  `http.pprof-token-file` to a private file containing a separate high-entropy
+  token (at least 32 bytes). Restart NGM and send that bearer token over
+  loopback. Do not expose this route through a local proxy. Collection from
+  TiDB, TiKV and PD uses separate endpoints.
+- Built-in metrics and Prometheus data routes retain their current access.
+  The optional VM allowlist, including `*`, is restricted to supported data
+  paths. Storage administration and unknown paths return 404.
+- Newly created private directories, SQLite files and logs use restrictive
+  permissions. Check any cross-user log shipping and backup access. Existing
+  files retain their modes.

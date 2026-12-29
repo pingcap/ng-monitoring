@@ -119,7 +119,6 @@ func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB
 				continue
 			}
 			currentNested[k] = newValue
-
 		}
 
 		var data []byte

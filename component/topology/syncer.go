@@ -3,6 +3,7 @@ package topology
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 
 const (
 	topologyPrefix          = "/topology/ng-monitoring"
+	dashboardAuthScheme     = "token-v1"
 	defaultRetryCnt         = 3
 	defaultTimeout          = 2 * time.Second
 	defRetryInterval        = 30 * time.Millisecond
@@ -38,26 +40,27 @@ type TopologySyncer struct {
 	topologySession     *concurrency.Session
 	serverInfo          *ServerInfo
 	serverInfoPublished bool
+	dashboardAuth       *dashboardAuthTokens
 	ctx                 context.Context
 	cancel              context.CancelFunc
-	done                chan struct{}
 }
 
 func NewTopologySyncer(do *domain.Domain) (*TopologySyncer, error) {
+	dashboardAuthToken, err := newDashboardAuthToken()
+	if err != nil {
+		return nil, fmt.Errorf("generate dashboard authentication token: %w", err)
+	}
 	syncer := &TopologySyncer{
-		do:         do,
-		serverInfo: getServerInfo(),
+		do:            do,
+		serverInfo:    getServerInfo(),
+		dashboardAuth: newDashboardAuthTokens(dashboardAuthToken, time.Now()),
 	}
 	syncer.ctx, syncer.cancel = context.WithCancel(context.Background())
 	return syncer, nil
 }
 
 func (s *TopologySyncer) Start() {
-	s.done = make(chan struct{})
-	go utils.GoWithRecovery(func() {
-		defer close(s.done)
-		s.topologyInfoKeeperLoop()
-	}, nil)
+	go utils.GoWithRecovery(s.topologyInfoKeeperLoop, nil)
 }
 
 func (s *TopologySyncer) topologyInfoKeeperLoop() {
@@ -75,9 +78,6 @@ func (s *TopologySyncer) topologyInfoKeeperLoop() {
 				log.Error("refresh topology in loop failed", zap.Error(err))
 			}
 		case <-s.topologySessionDone():
-			if s.ctx.Err() != nil {
-				return
-			}
 			log.Info("server topology syncer need to restart")
 			if err := s.newTopologySessionAndStoreServerInfo(); err != nil {
 				log.Error("server topology syncer restart failed", zap.Error(err))
@@ -96,6 +96,14 @@ func (s *TopologySyncer) refreshTopologyInfo() error {
 	}
 	if !s.serverInfoPublished {
 		return s.storeServerAndTopologyInfo()
+	}
+	if s.dashboardAuth.rotationDue(time.Now()) {
+		if err := s.storeServerAndTopologyInfo(); err != nil {
+			// Rotation failure must not prevent refreshing the existing liveness
+			// entry. Both the current and possibly published candidate still work.
+			return errors.Join(err, s.storeTopologyInfo())
+		}
+		return nil
 	}
 	return s.storeTopologyInfo()
 }
@@ -127,7 +135,13 @@ func (s *TopologySyncer) storeServerAndTopologyInfo() error {
 
 	cfg := config.GetGlobalConfig()
 	infoKey := fmt.Sprintf("%s/%s/info", topologyPrefix, cfg.AdvertiseAddress)
-	infoBuf, err := json.Marshal(s.serverInfo)
+	token, err := s.dashboardAuth.tokenForPublication(time.Now())
+	if err != nil {
+		return fmt.Errorf("rotate dashboard authentication token: %w", err)
+	}
+	info := *s.serverInfo
+	info.DashboardAuth = &DashboardAuthInfo{Scheme: dashboardAuthScheme, Token: token, ConfigWrite: "grant-v1"}
+	infoBuf, err := json.Marshal(&info)
 	if err != nil {
 		return err
 	}
@@ -145,6 +159,7 @@ func (s *TopologySyncer) storeServerAndTopologyInfo() error {
 	if err != nil {
 		return err
 	}
+	s.dashboardAuth.published(token, time.Now())
 	s.serverInfoPublished = true
 	return nil
 }
@@ -179,25 +194,6 @@ func (s *TopologySyncer) topologySessionDone() <-chan struct{} {
 
 func (s *TopologySyncer) Stop() {
 	s.cancel()
-	// Join the only writer before reading the current session. A cluster
-	// that never initialized may still be waiting for its first PD client.
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-	defer cancel()
-	if s.done != nil {
-		select {
-		case <-s.done:
-		case <-ctx.Done():
-			log.Warn("timeout stopping topology publisher")
-			return
-		}
-	}
-	if session := s.topologySession; session != nil {
-		// Session.Close would reuse the canceled keepalive context. Revoke
-		// only our lease, leaving a replacement process's records intact.
-		if _, err := session.Client().Revoke(ctx, session.Lease()); err != nil {
-			log.Warn("failed to revoke topology lease", zap.Error(err))
-		}
-	}
 }
 
 func putTopologyToEtcd(
@@ -217,7 +213,7 @@ func putTopologyToEtcd(
 		_, err = etcdCli.Txn(childCtx).Then(
 			// Server information is persistent, while liveness is bound to the
 			// current topology session. Publishing both in one transaction keeps
-			// the advertised transport consistent with liveness.
+			// the advertised Dashboard credential consistent with liveness.
 			clientv3.OpPut(infoKey, infoValue),
 			clientv3.OpPut(ttlKey, ttlValue, clientv3.WithLease(leaseID)),
 		).Commit()
@@ -294,22 +290,28 @@ func isContextDone(ctx context.Context) bool {
 	return false
 }
 
-// ServerInfo advertises the transport without publishing any credentials.
+// ServerInfo contains static server metadata and the current Dashboard credential.
+// The credential is filled into a publication snapshot when it rotates.
 type ServerInfo struct {
-	GitHash            string `json:"git_hash"`
-	IP                 string `json:"ip"`
-	Port               uint64 `json:"listening_port"`
-	StartTimestamp     int64  `json:"start_timestamp"`
-	DashboardTransport string `json:"dashboard_transport"`
+	GitHash        string             `json:"git_hash"`
+	IP             string             `json:"ip"`
+	Port           uint64             `json:"listening_port"`
+	StartTimestamp int64              `json:"start_timestamp"`
+	DashboardAuth  *DashboardAuthInfo `json:"dashboard_auth,omitempty"`
+}
+
+type DashboardAuthInfo struct {
+	ConfigWrite string `json:"config_write,omitempty"`
+	Scheme      string `json:"scheme"`
+	Token       string `json:"token"`
 }
 
 func getServerInfo() *ServerInfo {
 	info := &ServerInfo{
-		DashboardTransport: "mtls-v1",
-		GitHash:            printer.NGMGitHash,
-		IP:                 "",
-		Port:               0,
-		StartTimestamp:     time.Now().Unix(),
+		GitHash:        printer.NGMGitHash,
+		IP:             "",
+		Port:           0,
+		StartTimestamp: time.Now().Unix(),
 	}
 	cfg := config.GetGlobalConfig()
 	host, port, err := net.SplitHostPort(cfg.AdvertiseAddress)

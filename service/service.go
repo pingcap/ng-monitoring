@@ -1,18 +1,18 @@
 package service
 
 import (
-	"crypto/tls"
 	"net"
 
 	"github.com/pingcap/ng-monitoring/config"
 	"github.com/pingcap/ng-monitoring/database/docdb"
 	"github.com/pingcap/ng-monitoring/service/http"
+	"github.com/pingcap/ng-monitoring/utils"
 
 	"github.com/pingcap/log"
 	"go.uber.org/zap"
 )
 
-func Init(cfg *config.Config, docDB docdb.DocDB, serverTLS *tls.Config) func() {
+func Init(cfg *config.Config, docDB docdb.DocDB, validateDashboardToken func(string) bool, consume http.ConfigGrantConsumer) {
 	vmAllowlist, err := http.LoadVictoriaMetricsAllowlist(cfg.HTTP.VictoriaMetricsAllowlistFile)
 	if err != nil {
 		log.Fatal("failed to load VictoriaMetrics HTTP API allowlist", zap.Error(err))
@@ -26,5 +26,16 @@ func Init(cfg *config.Config, docDB docdb.DocDB, serverTLS *tls.Config) func() {
 		)
 	}
 
-	return http.ServeHTTP(cfg, tls.NewListener(listener, serverTLS), docDB, vmAllowlist)
+	go utils.GoWithRecovery(func() {
+		http.ServeHTTP(cfg, listener, docDB, vmAllowlist, validateDashboardToken, consume)
+	}, nil)
+
+	log.Info(
+		"starting http service",
+		zap.String("address", cfg.Address),
+	)
+}
+
+func Stop() {
+	http.StopHTTP()
 }

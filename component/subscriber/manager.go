@@ -74,7 +74,6 @@ func NewManager(
 func (m *Manager) Run() {
 	defer m.clearScrapers()
 	ticker := time.NewTicker(schemaCheckInterval)
-	defer ticker.Stop()
 	for {
 		select {
 		case getCfg := <-m.cfgSubscriber:
@@ -86,9 +85,7 @@ func (m *Manager) Run() {
 			m.components = getTopology()
 			m.subscribeController.UpdateTopology(getTopology())
 		case <-ticker.C:
-			if m.httpCli != nil {
-				m.updateSchemaCache()
-			}
+			m.updateSchemaCache()
 			continue
 		case <-m.ctx.Done():
 			return
@@ -206,7 +203,7 @@ func (m *Manager) tryUpdateSchemaCache(schemaVersion int64) {
 			updateSuccess = false
 			continue
 		}
-		log.Debug("updated table info", zap.Int("count", len(tableInfos)))
+		log.Info("update table info", zap.String("db", db.Name.O), zap.Reflect("table-info", tableInfos))
 		if len(tableInfos) == 0 {
 			continue
 		}

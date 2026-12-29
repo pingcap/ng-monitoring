@@ -13,8 +13,6 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -66,31 +64,13 @@ type MockProfileServer struct {
 	HttpServer *http.Server
 }
 
-// ProfileTLS creates an isolated client/server pair for a loopback scrape.
-func ProfileTLS(t *testing.T) (string, string) {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
-	leaf := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test-profile"},
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, IsCA: true, BasicConstraintsValid: true}
-	der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, key)
-	require.NoError(t, err)
-	dir := t.TempDir()
-	certFile, keyFile := filepath.Join(dir, "test cert.pem"), filepath.Join(dir, "test key.pem")
-	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600))
-	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), 0600))
-	return certFile, keyFile
-}
-
-func CreateMockProfileServer(t *testing.T, certFile, keyFile string) *MockProfileServer {
+func CreateMockProfileServer(t *testing.T) *MockProfileServer {
 	s := &MockProfileServer{}
-	s.Start(t, certFile, keyFile)
+	s.Start(t)
 	return s
 }
 
-func (s *MockProfileServer) Start(t *testing.T, certFile, keyFile string) {
+func (s *MockProfileServer) Start(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	router := http.NewServeMux()
@@ -133,16 +113,12 @@ func (s *MockProfileServer) Start(t *testing.T, certFile, keyFile string) {
 		require.NoError(t, err)
 	})
 
-	pool := x509.NewCertPool()
-	ca, err := os.ReadFile(certFile)
-	require.NoError(t, err)
-	require.True(t, pool.AppendCertsFromPEM(ca))
-	httpServer := &http.Server{TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, ClientCAs: pool, ClientAuth: tls.RequireAndVerifyClientCert},
+	httpServer := &http.Server{
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
-		if err := httpServer.ServeTLS(listener, certFile, keyFile); err != nil && err != http.ErrServerClosed {
+		if err = httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 			require.NoError(t, err)
 		}
 	}()
