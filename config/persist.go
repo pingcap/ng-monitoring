@@ -32,27 +32,20 @@ func LoadConfigFromStorage(ctx context.Context, db docdb.DocDB) error {
 				if newCfg.Valid() {
 					res.ContinueProfiling = newCfg
 				} else {
-					log.Info("load invalid config",
-						zap.String("module", module),
-						zap.Reflect("module-config", newCfg))
+					log.Warn("invalid persisted profiling configuration")
 				}
 			default:
-				err = fmt.Errorf("unknow module config in storage, module: %v, config: %v", module, cfgStr)
+				err = fmt.Errorf("unknown stored module")
 				return
 			}
-			log.Info("load config from storage",
-				zap.String("module", module),
-				zap.String("module-config", cfgStr),
-				zap.Reflect("global-config", res))
+			log.Info("loaded config", zap.String("module", module))
 		}
 		return
 	})
 	return err
 }
 
-func saveConfigIntoStorage(db docdb.DocDB) error {
-	cfg := GetGlobalConfig()
-	continuousProfilingCfg := cfg.ContinueProfiling
+func saveConfigIntoStorage(db docdb.DocDB, continuousProfilingCfg ContinueProfilingConfig) error {
 	data, err := json.Marshal(continuousProfilingCfg)
 	if err != nil {
 		return err

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	stdlog "log"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 
 	"github.com/pingcap/ng-monitoring/component/conprof"
@@ -38,7 +39,7 @@ const (
 
 var (
 	version          = pflag.BoolP(nmVersion, "V", false, "print version information and exit")
-	listenAddr       = pflag.String(nmAddr, "", "TCP address to listen for http connections")
+	listenAddr       = pflag.String(nmAddr, "", "TCP address to listen for HTTPS connections")
 	pdEndpoints      = pflag.StringSlice(nmPdEndpoints, nil, "Addresses of PD instances within the TiDB cluster. Multiple addresses are separated by commas, e.g. --pd.endpoints 10.0.0.1:2379,10.0.0.2:2379")
 	logPath          = pflag.String(nmLogPath, "", "Log path of ng monitoring server")
 	storagePath      = pflag.String(nmStoragePath, "", "Storage path of ng monitoring server")
@@ -62,6 +63,11 @@ func main() {
 		stdlog.Fatalf("Failed to initialize config, err: %s", err.Error())
 	}
 
+	serverTLS, err := cfg.PrepareTLS()
+	if err != nil {
+		stdlog.Fatalf("Failed to initialize TLS: %v", err)
+	}
+	config.StoreGlobalConfig(*cfg)
 	if cfg.Go.GCPercent > 0 {
 		debug.SetGCPercent(cfg.Go.GCPercent)
 	}
@@ -69,12 +75,14 @@ func main() {
 		debug.SetMemoryLimit(cfg.Go.MemoryLimit)
 	}
 
+	mustCreateDirs(cfg)
 	cfg.Log.InitDefaultLogger()
 	printer.PrintNGMInfo()
-	log.Info("config", zap.Any("config", cfg))
+	log.Info("NGM TLS enabled")
 
-	mustCreateDirs(cfg)
-
+	if err := os.MkdirAll(filepath.Join(cfg.Storage.Path, "tsdb"), 0700); err != nil {
+		stdlog.Fatal(err)
+	}
 	database.Init(cfg)
 	defer database.Stop()
 
@@ -112,7 +120,6 @@ func main() {
 	if err != nil {
 		log.Fatal("Failed to initialize topology", zap.Error(err))
 	}
-	defer topology.Stop()
 
 	pdvariable.Init(do)
 	defer pdvariable.Stop()
@@ -129,8 +136,10 @@ func main() {
 	}
 	defer conprof.Stop()
 
-	service.Init(cfg, docDB, topology.ValidateDashboardAuthToken)
-	defer service.Stop()
+	stopService := service.Init(cfg, docDB, serverTLS)
+	defer stopService()
+	topology.StartPublishing()
+	defer topology.Stop() // withdraw discovery before draining the listener
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -161,12 +170,12 @@ func overrideConfig(config *config.Config) {
 
 func mustCreateDirs(config *config.Config) {
 	if config.Log.Path != "" {
-		if err := os.MkdirAll(config.Log.Path, os.ModePerm); err != nil {
+		if err := os.MkdirAll(config.Log.Path, 0700); err != nil {
 			log.Fatal("failed to init log path", zap.Error(err))
 		}
 	}
 
-	if err := os.MkdirAll(config.Storage.Path, os.ModePerm); err != nil {
+	if err := os.MkdirAll(config.Storage.Path, 0700); err != nil {
 		log.Fatal("failed to init storage path", zap.Error(err))
 	}
 }

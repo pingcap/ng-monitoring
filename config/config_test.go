@@ -30,8 +30,10 @@ func TestConfig(t *testing.T) {
 	configFile := path.Join(path.Dir(localFile), "config.toml.example")
 	require.NoError(t, config.Load(configFile))
 	require.Equal(t, config.Address, "0.0.0.0:12020")
-	require.Equal(t, config.PD, PD{Endpoints: []string{"0.0.0.0:2379"}})
-	require.Equal(t, HTTPConfig{}, config.HTTP)
+	require.Equal(t, config.PD, PD{Endpoints: []string{"pd.example.internal:2379"}})
+	require.Equal(t, "dashboard-reader", config.HTTP.TLS.Reader)
+	require.Equal(t, "dashboard-writer", config.HTTP.TLS.Writer)
+	require.Empty(t, config.HTTP.TLS.Diagnostic)
 	require.Equal(t, config.Log, Log{Path: "log", Level: "INFO", MaxSize: 300, MaxDays: 0, MaxBackups: 10})
 	require.Equal(t, config.Storage, Storage{Path: "data", DocDBBackend: "sqlite", MetaRetentionSecs: 0})
 }
@@ -256,7 +258,7 @@ func TestConfigValid(t *testing.T) {
 	require.Equal(t, logCfg.valid().Error(), "log max-days should be greater than or equal to 0")
 	logCfg = Log{Path: "log", Level: "INFO", MaxBackups: -1}
 	require.Equal(t, logCfg.valid().Error(), "log max-backups should be greater than or equal to 0")
-	logCfg = Log{Path: "log", Level: "INFO"}
+	logCfg = Log{Path: t.TempDir(), Level: "INFO"}
 	require.Equal(t, logCfg.valid(), nil)
 	logCfg.InitDefaultLogger()
 	// Test Storage
@@ -397,7 +399,7 @@ func TestConfigPersist(t *testing.T) {
 	cfg.ContinueProfiling.Enable = true
 	cfg.ContinueProfiling.IntervalSeconds = 100
 	StoreGlobalConfig(cfg)
-	err = saveConfigIntoStorage(db)
+	err = saveConfigIntoStorage(db, cfg.ContinueProfiling)
 	require.NoError(t, err)
 
 	defCfg := GetDefaultConfig()

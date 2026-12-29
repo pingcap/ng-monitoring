@@ -39,6 +39,8 @@ func TestManager(t *testing.T) {
 	}()
 
 	cfg := config.GetDefaultConfig()
+	cfg.Security.SSLCert, cfg.Security.SSLKey = testutil.ProfileTLS(t)
+	cfg.Security.SSLCA = cfg.Security.SSLCert
 	cfg.ContinueProfiling.Enable = true
 	cfg.ContinueProfiling.ProfileSeconds = 1
 	cfg.ContinueProfiling.IntervalSeconds = 1
@@ -56,7 +58,7 @@ func TestManager(t *testing.T) {
 	manager.Start()
 	defer manager.Close()
 
-	mockServer := testutil.CreateMockProfileServer(t)
+	mockServer := testutil.CreateMockProfileServer(t, config.GetGlobalConfig().Security.SSLCert, config.GetGlobalConfig().Security.SSLKey)
 	defer mockServer.Stop(t)
 
 	addr := mockServer.Addr
@@ -140,7 +142,7 @@ func TestManager(t *testing.T) {
 	require.Equal(t, len(comp), len(components)-1)
 
 	// test for topology changed.
-	mockServer2 := testutil.CreateMockProfileServer(t)
+	mockServer2 := testutil.CreateMockProfileServer(t, config.GetGlobalConfig().Security.SSLCert, config.GetGlobalConfig().Security.SSLKey)
 	defer mockServer2.Stop(t)
 	addr2 := mockServer2.Addr
 	port2 := mockServer2.Port

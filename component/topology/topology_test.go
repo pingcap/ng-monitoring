@@ -27,6 +27,7 @@ func TestBasic(t *testing.T) {
 	comps := GetCurrentComponent()
 	require.Equal(t, len(comps), 0)
 
+	Stop()
 	InitForTest([]Component{
 		{Name: ComponentTiDB},
 	})
@@ -72,7 +73,6 @@ func TestTopology(t *testing.T) {
 	require.NoError(t, err)
 
 	sub := discover.Subscribe()
-	discoverInterval = time.Millisecond * 100
 	discover.Start()
 
 	getComponents := <-sub
@@ -89,9 +89,7 @@ func TestTopology(t *testing.T) {
 	require.Equal(t, uint64(12020), syncer.serverInfo.Port)
 	require.Equal(t, "b225682e6660cb617b8f4ccc77da252f845f411c", syncer.serverInfo.GitHash)
 	require.True(t, syncer.serverInfo.StartTimestamp > 0)
-	require.NotEmpty(t, syncer.dashboardAuth.currentToken())
 	syncer.serverInfo.StartTimestamp = 1639643120
-	syncer.dashboardAuth = newDashboardAuthTokens("test-dashboard-token", time.Now())
 	err = syncer.newTopologySessionAndStoreServerInfo()
 	require.NoError(t, err)
 
@@ -119,7 +117,7 @@ func TestTopology(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, int(resp.Count))
 		require.Equal(t, "/topology/ng-monitoring/10.0.1.8:12020/info", string(resp.Kvs[0].Key))
-		require.Equal(t, `{"git_hash":"b225682e6660cb617b8f4ccc77da252f845f411c","ip":"10.0.1.8","listening_port":12020,"start_timestamp":1639643120,"dashboard_auth":{"scheme":"token-v1","token":"test-dashboard-token"}}`, string(resp.Kvs[0].Value))
+		require.Equal(t, `{"git_hash":"b225682e6660cb617b8f4ccc77da252f845f411c","ip":"10.0.1.8","listening_port":12020,"start_timestamp":1639643120,"dashboard_transport":"mtls-v1"}`, string(resp.Kvs[0].Value))
 		return infoRevision
 	}
 	infoRevision := check(true)
@@ -131,19 +129,30 @@ func TestTopology(t *testing.T) {
 	require.Equal(t, infoRevision, check(false))
 
 	// If the initial atomic publication failed, the loop retries both entries.
-	topologyTimeToRefresh = time.Millisecond * 10
 	respd, err := etcdCli.Delete(context.Background(), topologyPrefix, clientv3.WithPrefix())
 	require.NoError(t, err)
 	require.Equal(t, 2, int(respd.Deleted))
 	syncer.serverInfoPublished = false
 	syncer.Start()
-	// wait syncer to restore the info.
-	time.Sleep(time.Millisecond * 100)
-	resp, err := etcdCli.Get(context.Background(), topologyPrefix, clientv3.WithPrefix())
-	require.NoError(t, err)
-	require.Equal(t, 2, int(resp.Count))
+	// Wait for the publication, independent of the periodic refresh interval.
+	require.Eventually(t, func() bool {
+		resp, err := etcdCli.Get(context.Background(), topologyPrefix, clientv3.WithPrefix())
+		return err == nil && resp.Count == 2
+	}, 5*time.Second, 10*time.Millisecond)
 	check(false)
+	// A different instance must retain its own lease and discovery key.
+	other, err := etcdCli.Grant(context.Background(), 45)
+	require.NoError(t, err)
+	otherKey := topologyPrefix + "/other:12020/ttl"
+	_, err = etcdCli.Put(context.Background(), otherKey, "other", clientv3.WithLease(other.ID))
+	require.NoError(t, err)
 	Stop()
+	after, err := etcdCli.Get(context.Background(), topologyPrefix+"/10.0.1.8:12020/ttl")
+	require.NoError(t, err)
+	require.Zero(t, after.Count)
+	after, err = etcdCli.Get(context.Background(), otherKey)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, after.Count)
 
 	// Test invalid address
 	cfg.AdvertiseAddress = "abcd"

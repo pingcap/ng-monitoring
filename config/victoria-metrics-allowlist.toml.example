@@ -1,12 +1,7 @@
-# Additional VictoriaMetrics HTTP API routes to expose through ng-monitoring.
-# These routes are added to the built-in Prometheus-compatible allowlist.
+# Optional data routes for the configured monitoring identity.
+# Use an explicit method and path. Wildcards and storage administration
+# routes cause startup to fail. Built-in routes do not need to be repeated.
 routes = [
-  # "GET /api/v1/example",
-  # "POST /api/v1/example",
+  # "GET /api/v1/export",
+  # "POST /api/v1/import/prometheus",
 ]
-
-# Use a single "*" entry to allow every path handled by the embedded
-# VictoriaMetrics components. This restores the legacy unrestricted fallback
-# and can expose destructive administrative APIs. Use it only when compatibility
-# is more important than API isolation.
-# routes = ["*"]

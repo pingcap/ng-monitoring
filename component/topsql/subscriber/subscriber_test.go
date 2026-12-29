@@ -2,6 +2,7 @@ package subscriber_test
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	sub "github.com/pingcap/ng-monitoring/component/topsql/subscriber"
 	"github.com/pingcap/ng-monitoring/config"
 	"github.com/pingcap/ng-monitoring/config/pdvariable"
+	"github.com/pingcap/ng-monitoring/utils/testutil"
 
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
@@ -200,4 +202,34 @@ func topoGetter(topo []topology.Component) topology.GetLatestTopology {
 	return func() []topology.Component {
 		return topo
 	}
+}
+
+// Force topology and EnableTopSQL to arrive before the configuration event.
+// The initial subscription must already use the validated cluster credentials.
+func TestSubscriberTLSBeforeConfigEvent(t *testing.T) {
+	cert, key := testutil.ProfileTLS(t)
+	cfg := config.GetDefaultConfig()
+	cfg.AdvertiseAddress = "127.0.0.1:12020"
+	cfg.HTTP.TLS = config.ServerTLS{CA: cert, Cert: cert, Key: key, Reader: "read", Writer: "write"}
+	cfg.Security = config.Security{SSLCA: cert, SSLCert: cert, SSLKey: key}
+	serverTLS, err := cfg.PrepareTLS()
+	require.NoError(t, err)
+	serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
+	defer config.StoreGlobalConfig(config.GetGlobalConfig())
+	config.StoreGlobalConfig(cfg)
+
+	ts := &testSuite{varSubscriber: make(pdvariable.Subscriber), topoSubscriber: make(topology.Subscriber), cfgSubscriber: make(config.Subscriber), store: mock.NewMemStore(), service: mock.NewMockPubSub()}
+	ts.ip, ts.port, err = ts.service.Listen("127.0.0.1:0", serverTLS)
+	require.NoError(t, err)
+	go ts.service.Serve()
+	ts.subscriber = sub.NewSubscriber(ts.topoSubscriber, ts.varSubscriber, ts.cfgSubscriber, nil, ts.store)
+	defer ts.Close()
+	ts.topoSubscriber <- topoGetter([]topology.Component{
+		{Name: topology.ComponentTiDB, IP: ts.ip, StatusPort: ts.port},
+		{Name: topology.ComponentTiKV, IP: ts.ip, Port: ts.port},
+	})
+	ts.varSubscriber <- enable
+	ts.cfgSubscriber <- config.GetGlobalConfig
+	ts.checkTiDBScrape(t)
+	ts.checkTiKVScrape(t)
 }

@@ -7,7 +7,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -164,7 +167,7 @@ func setupHTTPService(t *testing.T, docDB docdb.DocDB) string {
 
 	ng.Use(gin.Recovery())
 	configGroup := ng.Group("/config")
-	HTTPService(configGroup, docDB)
+	HTTPService(configGroup, configGroup, docDB)
 	httpServer := &http.Server{Handler: ng}
 
 	go func() {
@@ -173,4 +176,74 @@ func setupHTTPService(t *testing.T, docDB docdb.DocDB) string {
 		}
 	}()
 	return listener.Addr().String()
+}
+
+// Hold the first save open while a second request changes the same field.
+type blockingConfigStore struct {
+	docdb.DocDB
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (db *blockingConfigStore) SaveConfig(ctx context.Context, cfg map[string]string) error {
+	var v ContinueProfilingConfig
+	if err := json.Unmarshal([]byte(cfg[continuousProfilingModule]), &v); err != nil {
+		return err
+	}
+	if v.Enable {
+		close(db.entered)
+		<-db.release
+	}
+	return db.DocDB.SaveConfig(ctx, cfg)
+}
+
+func TestConcurrentProfileWrites(t *testing.T) {
+	defer StoreGlobalConfig(GetGlobalConfig())
+	StoreGlobalConfig(GetDefaultConfig())
+	dir := t.TempDir()
+	db, err := docdb.NewSQLiteDB(dir, true)
+	require.NoError(t, err)
+	blocking := &blockingConfigStore{DocDB: db, entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(blocking.release) })
+	defer release()
+	handler := handlePostConfig(blocking)
+	post := func(body string) <-chan string {
+		result := make(chan string, 1)
+		go func() {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/config", strings.NewReader(body))
+			handler(c)
+			result <- c.GetString("ngm.config.result")
+		}()
+		return result
+	}
+	first := post(`{"continuous_profiling":{"enable":true,"profile_seconds":4}}`)
+	select {
+	case <-blocking.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first save never started")
+	}
+	require.True(t, GetGlobalConfig().ContinueProfiling.Enable)
+	second := post(`{"continuous_profiling":{"enable":false}}`)
+	select {
+	case <-second:
+		release()
+		<-first
+		db.Close()
+		t.Fatal("second write overtook first save")
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	require.Equal(t, "published_saved", <-first)
+	require.Equal(t, "published_saved", <-second)
+	current := GetGlobalConfig().ContinueProfiling
+	require.False(t, current.Enable)
+	require.Equal(t, 4, current.ProfileSeconds)
+	require.NoError(t, db.Close())
+	reopened, err := docdb.NewSQLiteDB(dir, true)
+	require.NoError(t, err)
+	defer reopened.Close()
+	StoreGlobalConfig(GetDefaultConfig())
+	require.NoError(t, LoadConfigFromStorage(context.Background(), reopened))
+	require.Equal(t, current, GetGlobalConfig().ContinueProfiling)
 }

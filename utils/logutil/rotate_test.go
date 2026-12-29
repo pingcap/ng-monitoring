@@ -26,6 +26,18 @@ func TestNewRotateWriter(t *testing.T) {
 	info, err := os.Stat(logFile)
 	require.NoError(t, err)
 	require.False(t, info.IsDir())
+	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	_, err = writer.Write([]byte("entry"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Rotate())
+	entries, err := os.ReadDir(filepath.Dir(logFile))
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	for _, file := range entries {
+		st, err := file.Info()
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0600), st.Mode().Perm())
+	}
 	require.NoError(t, writer.Close())
 }
 

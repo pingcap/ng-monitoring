@@ -17,11 +17,7 @@ func NewRotateWriter(cfg log.FileLogConfig) (*lumberjack.Logger, error) {
 	if cfg.MaxSize == 0 {
 		cfg.MaxSize = defaultMaxSizeMB
 	}
-	file, err := os.OpenFile(cfg.Filename, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
-	if err != nil {
-		return nil, err
-	}
-	if err := file.Close(); err != nil {
+	if err := PrepareLogFile(cfg.Filename); err != nil {
 		return nil, err
 	}
 	return &lumberjack.Logger{
@@ -31,4 +27,13 @@ func NewRotateWriter(cfg log.FileLogConfig) (*lumberjack.Logger, error) {
 		MaxAge:     cfg.MaxDays,
 		LocalTime:  true,
 	}, nil
+}
+
+// PrepareLogFile preserves the mode of existing files on upgrade.
+func PrepareLogFile(filename string) error {
+	f, err := os.OpenFile(filename, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }

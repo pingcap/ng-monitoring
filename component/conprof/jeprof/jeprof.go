@@ -4,10 +4,13 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
-	"io"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pingcap/ng-monitoring/component/conprof/internal/svg"
 
@@ -17,41 +20,38 @@ import (
 //go:embed jeprof.in
 var jeprof string
 
-func FetchRaw(url string, cfg config.HTTPClientConfig) ([]byte, error) {
-	cmd := exec.Command("perl", "/dev/stdin", "--raw", url) //nolint:gosec
+func FetchRaw(ctx context.Context, address string, cfg config.HTTPClientConfig) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(address)
+	t := cfg.TLSConfig
+	if err != nil || u.Scheme != "https" || u.Host == "" || t.CAFile == "" || t.CertFile == "" || t.KeyFile == "" {
+		return nil, fmt.Errorf("TiKV heap profiling requires an HTTPS endpoint and cluster credentials")
+	}
+	dir, err := os.MkdirTemp("", "ngm-jeprof-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	timeout := 60
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = max(1, int(time.Until(deadline).Seconds()))
+	}
+	cmd := exec.CommandContext(ctx, "perl", "/dev/stdin", "--raw", address) //nolint:gosec
+	configureCancellation(cmd)
 	cmd.Stdin = strings.NewReader(jeprof)
-	cmd.Env = prepareJeprofEnv()
-	if len(cfg.TLSConfig.CertFile) != 0 && len(cfg.TLSConfig.KeyFile) != 0 {
-		cmd.Env = append(cmd.Env, fmt.Sprintf(
-			"URL_FETCHER=curl -s --cert %s --key %s --cacert %s",
-			cfg.TLSConfig.CertFile,
-			cfg.TLSConfig.KeyFile,
-			cfg.TLSConfig.CAFile,
-		))
+	cmd.Env = append(prepareJeprofEnv(), "JEPROF_TMPDIR="+dir, "TMPDIR="+dir,
+		"NGM_CA="+t.CAFile, "NGM_CERT="+t.CertFile, "NGM_KEY="+t.KeyFile, "NGM_TIMEOUT="+strconv.Itoa(timeout))
+	data, err := cmd.Output()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to fetch TiKV heap profile: %w", err)
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, err
-	}
-	err = cmd.Start()
-	if err != nil {
-		return nil, err
-	}
-	data, err := io.ReadAll(stdout)
-	if err != nil {
-		return nil, err
-	}
-	errMsg, err := io.ReadAll(stderr)
-	if err != nil {
-		return nil, err
-	}
-	err = cmd.Wait()
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch tikv heap profile: %s", errMsg)
+	if len(data) == 0 {
+		return nil, fmt.Errorf("empty TiKV heap profile")
 	}
 	return data, nil
 }
@@ -74,49 +74,35 @@ func ConvertToSVGContext(ctx context.Context, data []byte) ([]byte, error) {
 }
 
 func convertToDot(ctx context.Context, data []byte) ([]byte, error) {
-	f, err := os.CreateTemp("", "prof")
+	return convert(ctx, "--dot", data)
+}
+
+func ConvertToText(ctx context.Context, data []byte) ([]byte, error) {
+	return convert(ctx, "--collapsed", data)
+}
+
+func convert(ctx context.Context, format string, data []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp("", "ngm-jeprof-")
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(f.Name())
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
+	defer os.RemoveAll(dir)
+	name := filepath.Join(dir, "profile")
+	if err := os.WriteFile(name, data, 0600); err != nil {
 		return nil, err
 	}
-	if err := f.Close(); err != nil {
-		return nil, err
-	}
-
-	cmd := exec.CommandContext(ctx, "perl", "/dev/stdin", "--dot", f.Name()) //nolint:gosec
+	cmd := exec.CommandContext(ctx, "perl", "/dev/stdin", format, name) //nolint:gosec
+	configureCancellation(cmd)
 	cmd.Stdin = strings.NewReader(jeprof)
-	cmd.Env = prepareJeprofEnv()
-	dotContent, err := cmd.Output()
+	cmd.Env = append(prepareJeprofEnv(), "JEPROF_TMPDIR="+dir, "TMPDIR="+dir)
+	content, err := cmd.Output()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return dotContent, err
-}
-
-func ConvertToText(data []byte) ([]byte, error) {
-	f, err := os.CreateTemp("", "prof")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(data)
-	if err != nil {
-		return nil, err
-	}
-
-	// Brendan Gregg's collapsed stack format
-	cmd := exec.Command("perl", "/dev/stdin", "--collapsed", f.Name()) //nolint:gosec
-	cmd.Stdin = strings.NewReader(jeprof)
-	cmd.Env = prepareJeprofEnv()
-	textContent, err := cmd.Output()
-	if err != nil {
-		return nil, err
-	}
-	return textContent, nil
+	return content, err
 }
 
 func prepareJeprofEnv() []string {

@@ -3,13 +3,26 @@
 # Server address.
 address = "0.0.0.0:12020"
 
-advertise-address = "0.0.0.0:12020"
+# Use the exact DNS name or IP from the server certificate SAN.
+advertise-address = "ngm.example.internal:12020"
 
 [http]
 # Optional path to a VictoriaMetrics HTTP API allowlist file. The file is loaded
 # once during startup and its routes are added to the built-in Prometheus-compatible
 # allowlist. See victoria-metrics-allowlist.toml.example for the file format.
 # victoria-metrics-allowlist-file = "/path/to/victoria-metrics-allowlist.toml"
+
+# Required. Use a dedicated issuer for NGM clients and distinct, exact CNs.
+[http.tls]
+client-ca = "/etc/ngm/clients-ca.pem"
+cert = "/etc/ngm/server.pem"
+key = "/etc/ngm/server-key.pem"
+reader-cn = "dashboard-reader"
+writer-cn = "dashboard-writer"
+# Required for metrics and the Prometheus-compatible API.
+# monitor-cn = "ngm-monitor"
+# Only enable remote NGM pprof for a dedicated diagnostic client.
+# diagnostic-cn = "ngm-diagnostics"
 
 [log]
 # Log path
@@ -53,7 +66,7 @@ max-backups = 10
 
 [pd]
 # Addresses of PD instances within the TiDB cluster. Multiple addresses are separated by commas, e.g. ["10.0.0.1:2379","10.0.0.2:2379"]
-endpoints = ["0.0.0.0:2379"]
+endpoints = ["pd.example.internal:2379"]
 
 [storage]
 # Storage path of ng monitoring server
@@ -61,9 +74,10 @@ path = "data"
 docdb-backend = "sqlite"
 
 [security]
-ca-path = ""
-cert-path = ""
-key-path = ""
+# Outbound cluster credentials for PD, etcd and collection.
+ca-path = "/etc/ngm/cluster-ca.pem"
+cert-path = "/etc/ngm/collector.pem"
+key-path = "/etc/ngm/collector-key.pem"
 
 [tsdb]
 # Data with timestamps outside the retentionPeriod is automatically deleted

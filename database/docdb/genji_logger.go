@@ -40,7 +40,7 @@ func initLogger(logPath, logLevel string, fileCfg log.FileLogConfig) (*logger, e
 		logDir = logPath
 	} else {
 		logDir = path.Join(logPath, "docdb-log")
-		err := os.MkdirAll(logDir, os.ModePerm)
+		err := os.MkdirAll(logDir, 0700)
 		if err != nil {
 			return nil, err
 		}

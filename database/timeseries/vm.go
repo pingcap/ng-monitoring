@@ -117,7 +117,7 @@ func initLogger(cfg *config.Config) error {
 	} else {
 		// create tsdb log dir
 		logDir = path.Join(cfg.Storage.Path, "tsdb-log")
-		err := os.MkdirAll(logDir, os.ModePerm)
+		err := os.MkdirAll(logDir, 0700)
 		if err != nil {
 			return err
 		}

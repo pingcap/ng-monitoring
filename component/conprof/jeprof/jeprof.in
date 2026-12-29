@@ -245,7 +245,6 @@ Miscellaneous:
 Environment Variables:
    JEPROF_TMPDIR        Profiles directory. Defaults to \$HOME/jeprof
    JEPROF_TOOLS         Prefix for object tools pathnames
-   URL_FETCHER          Command to fetch remote profiles
 
 Examples:
 
@@ -303,8 +302,9 @@ sub Init() {
   # Setup tmp-file name and handler to clean it up.
   # We do this in the very beginning so that we can use
   # error() and cleanup() function anytime here after.
-  $main::tmpfile_sym = "/tmp/jeprof$$.sym";
-  $main::tmpfile_ps = "/tmp/jeprof$$";
+  my $private_tmp = $ENV{"JEPROF_TMPDIR"} || $ENV{"TMPDIR"} || "/tmp";
+  $main::tmpfile_sym = "$private_tmp/jeprof$$.sym";
+  $main::tmpfile_ps = "$private_tmp/jeprof$$";
   $main::next_tmpfile = 0;
   $SIG{'INT'} = \&sighandler;
 
@@ -522,9 +522,12 @@ sub Init() {
   $main::prog = "";
   @main::pfile_args = ();
 
-  # Override url_fetcher variable if URL_FETCHER environment variable is set
-  if ($ENV{URL_FETCHER}) {
-    @URL_FETCHER = split(' ', $ENV{URL_FETCHER});
+  # Preserve paths with spaces as separate argv entries. Never use plain
+  # HTTP for a cluster-authenticated fetch.
+  if ($ENV{NGM_CA}) {
+    @URL_FETCHER = ("curl", "-q", "-s", "--fail", "--proto", "=https",
+                    "--max-time", $ENV{NGM_TIMEOUT}, "--cacert", $ENV{NGM_CA},
+                    "--cert", $ENV{NGM_CERT}, "--key", $ENV{NGM_KEY});
   }
 
   # Remote profiling without a binary (using $SYMBOL_PAGE instead)
@@ -3412,7 +3415,7 @@ sub AddFetchTimeout {
   my $timeout = shift;
   my @fetcher = @_;
   if (defined($timeout)) {
-    if (join(" ", @fetcher) =~ m/\bcurl -s/) {
+    if (join(" ", @fetcher) =~ m/\bcurl (?:-q )?-s/) {
       push(@fetcher, "--max-time", sprintf("%d", $timeout));
     } elsif (join(" ", @fetcher) =~ m/\brpcget\b/) {
       push(@fetcher, sprintf("--deadline=%d", $timeout));
@@ -3499,7 +3502,7 @@ sub FetchSymbols {
     my $url = SymbolPageURL();
 
     my $command_line;
-    if (join(" ", @URL_FETCHER) =~ m/\bcurl -s/) {
+    if (join(" ", @URL_FETCHER) =~ m/\bcurl (?:-q )?-s/) {
       $url = ResolveRedirectionForCurl($url);
       $url = AppendSymbolFilterParams($url);
       $command_line = ShellEscape(@URL_FETCHER, "-d", "\@$main::tmpfile_sym",

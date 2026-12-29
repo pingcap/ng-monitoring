@@ -95,7 +95,7 @@ func (l *variableLoader) loadGlobalConfigLoop(ctx context.Context) {
 		log.Error("first load global config failed", zap.Error(err))
 		cfg = DefaultPDVariable()
 	} else {
-		log.Info("first load global config", zap.Reflect("global-config", cfg))
+		log.Info("loaded PD configuration")
 		l.variable.Store(*cfg)
 		l.notifySubscriber()
 	}

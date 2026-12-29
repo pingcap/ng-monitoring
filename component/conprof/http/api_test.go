@@ -38,6 +38,8 @@ func (ts *testSuite) setup(t *testing.T) {
 	ts.db, err = docdb.NewGenjiDBFromGenji(testutil.NewGenjiDB(t, ts.tmpDir))
 	require.NoError(t, err)
 	cfg := config.GetDefaultConfig()
+	cfg.Security.SSLCert, cfg.Security.SSLKey = testutil.ProfileTLS(t)
+	cfg.Security.SSLCA = cfg.Security.SSLCert
 	cfg.ContinueProfiling.Enable = true
 	cfg.ContinueProfiling.ProfileSeconds = 1
 	cfg.ContinueProfiling.IntervalSeconds = 1
@@ -57,7 +59,7 @@ func TestAPI(t *testing.T) {
 	defer ts.close(t)
 
 	httpAddr := setupHTTPService(t)
-	mockServer := testutil.CreateMockProfileServer(t)
+	mockServer := testutil.CreateMockProfileServer(t, config.GetGlobalConfig().Security.SSLCert, config.GetGlobalConfig().Security.SSLKey)
 	defer mockServer.Stop(t)
 
 	// wait for http server ready

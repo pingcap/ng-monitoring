@@ -1,3 +1,6 @@
+> Historical procedure for older `token-v1` deployments only. Current servers
+> publish `mtls-v1`. See [HTTPS migration and revocation](https.md).
+
 # Dashboard token rotation and emergency revocation
 
 ng-monitoring generates a random 32-byte bearer token for Dashboard-only APIs.

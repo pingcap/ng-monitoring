@@ -15,6 +15,7 @@ import (
 
 	"github.com/pingcap/ng-monitoring/database/docdb"
 	"github.com/pingcap/ng-monitoring/utils"
+	"github.com/pingcap/ng-monitoring/utils/logutil"
 
 	"github.com/BurntSushi/toml"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/procutil"
@@ -263,7 +264,8 @@ type Go struct {
 }
 
 type HTTPConfig struct {
-	VictoriaMetricsAllowlistFile string `toml:"victoria-metrics-allowlist-file" json:"victoria_metrics_allowlist_file"`
+	TLS                          ServerTLS `toml:"tls" json:"-"`
+	VictoriaMetricsAllowlistFile string    `toml:"victoria-metrics-allowlist-file" json:"victoria_metrics_allowlist_file"`
 }
 
 type PD struct {
@@ -274,7 +276,13 @@ func (p *PD) valid() error {
 	if len(p.Endpoints) == 0 {
 		return fmt.Errorf("unexpected empty pd endpoints, please specify at least one, e.g. --pd.endpoints \"127.0.0.1:2379\"")
 	}
-
+	for _, addr := range p.Endpoints {
+		host, port, err := net.SplitHostPort(addr)
+		number, portErr := strconv.ParseUint(port, 10, 16)
+		if err != nil || host == "" || strings.ContainsAny(host, "/?#@ \t\r\n") || portErr != nil || number == 0 {
+			return fmt.Errorf("PD endpoints must use host:port without a URL scheme")
+		}
+	}
 	return nil
 }
 
@@ -350,6 +358,9 @@ func (l *Log) InitDefaultLogger() {
 	cfg := &log.Config{Level: strings.ToLower(l.Level)}
 	if l.Path != "" {
 		cfg.File = l.FileLogConfig(path.Join(l.Path, "ng.log"))
+		if err := logutil.PrepareLogFile(cfg.File.Filename); err != nil {
+			stdlog.Fatalf("Failed to open log: %v", err)
+		}
 	}
 
 	logger, p, err := log.InitLogger(cfg)
@@ -388,8 +399,9 @@ func ReloadRoutine(ctx context.Context, configPath string) {
 			continue
 		}
 
-		if len(newCfg.PD.Endpoints) == 0 {
-			log.Warn("unexpected empty PD endpoints")
+		newCfg.trimFiledSpace()
+		if newCfg.PD.valid() != nil {
+			log.Warn("invalid PD endpoints")
 			continue
 		}
 
@@ -426,7 +438,9 @@ func (s *Security) GetTLSConfig() *tls.Config {
 	if s.SSLCA == "" || s.SSLCert == "" || s.SSLKey == "" {
 		return nil
 	}
-	s.tlsConfig = buildTLSConfig(s.SSLCA, s.SSLKey, s.SSLCert)
+	if err := s.loadTLS(); err != nil {
+		log.Fatal("Failed to load certificates", zap.Error(err))
+	}
 	return s.tlsConfig
 }
 
@@ -440,17 +454,19 @@ func (s *Security) GetHTTPClientConfig() commonconfig.HTTPClientConfig {
 	}
 }
 
-func buildTLSConfig(caPath, keyPath, certPath string) *tls.Config {
+func (s *Security) loadTLS() error {
 	tlsInfo := transport.TLSInfo{
-		TrustedCAFile: caPath,
-		KeyFile:       keyPath,
-		CertFile:      certPath,
+		TrustedCAFile: s.SSLCA,
+		KeyFile:       s.SSLKey,
+		CertFile:      s.SSLCert,
 	}
-	tlsConfig, err := tlsInfo.ClientConfig()
+	cfg, err := tlsInfo.ClientConfig()
 	if err != nil {
-		log.Fatal("Failed to load certificates", zap.Error(err))
+		return err
 	}
-	return tlsConfig
+	cfg.MinVersion = tls.VersionTLS12
+	s.tlsConfig = cfg
+	return nil
 }
 
 type TSDB struct {
