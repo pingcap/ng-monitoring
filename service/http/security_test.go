@@ -16,6 +16,7 @@ import (
 	"github.com/pingcap/ng-monitoring/database/docdb"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 )
 
@@ -34,10 +35,16 @@ func (d *recordingDB) SaveConfig(context.Context, map[string]string) error {
 }
 
 func TestConfigAccess(t *testing.T) {
+	for _, level := range []zapcore.Level{zap.InfoLevel, zap.WarnLevel, zap.ErrorLevel} {
+		t.Run(level.String(), func(t *testing.T) { testConfigAccess(t, level) })
+	}
+}
+
+func testConfigAccess(t *testing.T, level zapcore.Level) {
 	defer config.StoreGlobalConfig(config.GetGlobalConfig())
 	config.StoreGlobalConfig(config.GetDefaultConfig())
-	core, logs := observer.New(zap.InfoLevel)
-	restore := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.InfoLevel)})
+	core, logs := observer.New(level)
+	restore := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(level)})
 	defer restore()
 	db := &recordingDB{}
 	router := gin.New()
@@ -85,6 +92,9 @@ func TestConfigAccess(t *testing.T) {
 	send("private-read", "authorized", "application/json", valid, 500)
 	events := logs.FilterMessage("ngm configuration write").All()
 	require.Len(t, events, 9)
+	require.Equal(t, "authorization_unavailable", events[3].ContextMap()["result"])
+	require.Equal(t, "unavailable", events[3].ContextMap()["request_id"])
+	require.Equal(t, level, log.GetLevel())
 	for i, result := range []string{"published_saved", "published_save_failed", "published_save_unknown"} {
 		fields := events[6+i].ContextMap()
 		require.Equal(t, result, fields["result"])
@@ -93,6 +103,35 @@ func TestConfigAccess(t *testing.T) {
 	require.Equal(t, true, events[8].ContextMap()["interrupted"])
 	require.EqualValues(t, 500, events[8].ContextMap()["status"])
 	require.NotContains(t, fmt.Sprint(events), "private-")
+}
+
+func TestUnusablePprofTokenFile(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	defer log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.WarnLevel)})()
+	file := filepath.Join(t.TempDir(), "private-path")
+	for _, token := range []string{"", "private-short"} {
+		if token != "" {
+			require.NoError(t, os.WriteFile(file, []byte(token), 0600))
+		}
+		router := gin.New()
+		registerRoutes(router, nil, VictoriaMetricsAllowlist{}, nil, nil, file)
+		warnings := logs.TakeAll()
+		require.Len(t, warnings, 1)
+		require.Equal(t, zap.WarnLevel, warnings[0].Level)
+		require.Contains(t, warnings[0].Message, "pprof-token-file")
+		require.NotContains(t, fmt.Sprint(warnings), "private-")
+		r := httptest.NewRequest("GET", "/debug/pprof/", nil)
+		r.RemoteAddr = "127.0.0.1:1234"
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		require.Equal(t, 403, w.Code)
+		events := logs.TakeAll()
+		require.Len(t, events, 1)
+		require.Equal(t, "NGM diagnostic access", events[0].Message)
+		require.Equal(t, false, events[0].ContextMap()["allowed"])
+		require.NotContains(t, fmt.Sprint(events), "private-")
+	}
 }
 
 func TestOptInLocalPprof(t *testing.T) {

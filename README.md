@@ -155,22 +155,31 @@ for HTTP, the monitoring endpoints and etcd. This change does not add encryption
 - Dashboard checks the user's write privilege before issuing a 30-second
   grant for one configuration POST. NGM consumes it atomically. Queries,
   downloads and scrapes use no grants. See [the API examples](component/conprof/README.md).
-- Older Dashboard versions and scripts with only the topology token can read
-  data but receive 403 on configuration changes. Move writes to Dashboard.
+- Check every PD instance that can serve Dashboard. A Dashboard without
+  `token-v1` support (including the one in PD v8.5.7) cannot read Top SQL or
+  download profiles from an upgraded NGM. A client with just the topology
+  token can read but gets 403 on configuration changes. Move scripts that
+  change settings to Dashboard's authenticated JSON endpoint.
 - The trust boundary includes PD's etcd. Restrict the prefix
   `/ng-monitoring/config-writes/` to trusted services. Dashboard needs lease
   creation and put access. NGM needs read and delete access. Check any custom
   ACLs before deployment. An unavailable authorization service blocks writes.
-  Correlate logs by `request_id`. On a persistence error, check both the live
-  value and the saved value before retrying.
+  Correlate logs by `request_id`. Configuration audits retain their INFO
+  severity even at WARN or ERROR. Include these events in log collection.
+  On a persistence error, check both the live and saved values before retrying.
 - NGM's own pprof is disabled by default. To use it locally, set
   `http.pprof-token-file` to a private file containing a separate high-entropy
   token (at least 32 bytes). Restart NGM and send that bearer token over
   loopback. Do not expose this route through a local proxy. Collection from
   TiDB, TiKV and PD uses separate endpoints.
-- Built-in metrics and Prometheus data routes retain their current access.
-  The optional VM allowlist, including `*`, is restricted to supported data
-  paths. Storage administration and unknown paths return 404.
+- The built-in Prometheus remote write endpoint (`POST /api/v1/write`),
+  queries and scrapes keep their existing access. Before upgrading, check
+  actual client URLs, including installations that previously relied on
+  automatic VictoriaMetrics routing. Switch remote write clients using
+  `/api/v1/push` to `/api/v1/write`. Send OpenTelemetry, InfluxDB and
+  Pushgateway-style traffic to a compatible receiver. These routes and
+  storage administration return 404 even with an explicit rule or `*`.
+  See the [supported extensions](config/victoria-metrics-allowlist.toml.example).
 - Newly created private directories, SQLite files and logs use restrictive
   permissions. Check any cross-user log shipping and backup access. Existing
   files retain their modes.

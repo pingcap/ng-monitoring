@@ -47,17 +47,18 @@ func TestDomain(t *testing.T) {
 	config.StoreGlobalConfig(cfg)
 	pdCli2, err := do.GetPDClient()
 	require.NoError(t, err)
-	require.Equal(t, pdCli1, pdCli2)
+	require.Same(t, pdCli1, pdCli2)
 
 	mockPD2 := testutil.MockPDHTTPServer{}
 	mockPD2.Setup(t)
 	defer mockPD2.Close(t)
 	cfg.PD.Endpoints = []string{mockPD2.Addr}
 	config.StoreGlobalConfig(cfg)
-	time.Sleep(time.Millisecond * 10)
-	pdCli3, err := do.GetPDClient()
-	require.NoError(t, err)
-	require.NotEqual(t, pdCli1, pdCli3)
+	// Check identity without inspecting a live HTTP transport's mutable fields.
+	require.Eventually(t, func() bool {
+		pdCli3, err := do.GetPDClient()
+		return err == nil && pdCli3 != pdCli1
+	}, 3*time.Second, 10*time.Millisecond)
 }
 
 func TestClientMaintainer(t *testing.T) {

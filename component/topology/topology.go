@@ -47,12 +47,15 @@ func ValidateDashboardAuthToken(token string) bool {
 // The digest binds the exact body to a request and this NGM token generation.
 // Neither the token nor the configuration is stored in the grant.
 func ConsumeConfigWrite(ctx context.Context, token, id string, body []byte) (string, error) {
-	client, err := syncer.do.GetEtcdClient()
-	if err != nil {
-		return "", err
+	if syncer == nil || syncer.do == nil {
+		return "", fmt.Errorf("topology not initialized")
 	}
 	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
+	client, err := syncer.do.GetEtcdClientContext(ctx)
+	if err != nil {
+		return "", err
+	}
 	key := fmt.Sprintf("/ng-monitoring/config-writes/%x", sha256.Sum256([]byte(token+"\n"+id+"\n"+string(body))))
 	resp, err := client.Delete(ctx, key, clientv3.WithPrevKV())
 	if err != nil {

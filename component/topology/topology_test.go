@@ -17,6 +17,32 @@ import (
 	"go.etcd.io/etcd/tests/v3/integration"
 )
 
+func TestConfigWriteWaitingForEtcd(t *testing.T) {
+	defer config.StoreGlobalConfig(config.GetGlobalConfig())
+	cfg := config.GetDefaultConfig()
+	cfg.PD.Endpoints = nil
+	config.StoreGlobalConfig(cfg)
+	do := domain.NewDomain()
+	defer do.Close()
+	old := syncer
+	defer func() { syncer = old }()
+	syncer = &TopologySyncer{do: do}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := ConsumeConfigWrite(ctx, "token", "request", nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		t.Fatal("configuration write ignored the request deadline during etcd initialization")
+	}
+}
+
 func TestBasic(t *testing.T) {
 	cfg := config.GetDefaultConfig()
 	config.StoreGlobalConfig(cfg)
