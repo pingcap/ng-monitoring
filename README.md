@@ -179,11 +179,12 @@ for HTTP, the monitoring endpoints and etcd. This change does not add encryption
 - The built-in Prometheus remote write endpoint (`POST /api/v1/write`),
   queries and scrapes keep their existing access. Before upgrading, check
   actual client URLs, including installations that previously relied on
-  automatic VictoriaMetrics routing. For other data APIs such as
-  `/api/v1/push`, InfluxDB, OTLP and Pushgateway-style imports, list each
-  method and path in [the allowlist](config/victoria-metrics-allowlist.toml.example).
-  A legacy `*` allows supported data APIs only. Storage administration
-  returns 404 even when explicitly listed.
+  automatic VictoriaMetrics routing. List each additional method and full
+  path in [the allowlist](config/victoria-metrics-allowlist.toml.example).
+  This includes protocol aliases, Pushgateway jobs, Graphite queries, VM
+  readiness checks and VMUI assets. A legacy `*` enables supported extensions
+  only. Storage administration, series deletion, configuration access and
+  reload remain unavailable through these rules.
 - Newly created private directories, SQLite files and logs use restrictive
   permissions. Check any cross-user log shipping and backup access. Existing
   files retain their modes.

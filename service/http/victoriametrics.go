@@ -58,28 +58,47 @@ var supportedHTTPMethods = map[string]struct{}{
 	http.MethodTrace:   {},
 }
 
-// Route optional data APIs directly to their owner. Never dispatch to
-// embedded storage administration, even for a locally supplied allowlist.
+// Match the local allowlist before resolving VM aliases. Delegate data-only
+// protocol families to VM. Shared namespaces also contain admin operations,
+// so only forward specific data paths there. Never fall back to vmstorage.
 func extraRoute(r VictoriaMetricsRoute) (useInsert, ok bool) {
-	switch r.Path {
-	case "/write", "/api/v2/write", "/opentelemetry/v1/metrics":
-		return true, r.Method == http.MethodPost
+	read := r.Method == http.MethodGet || r.Method == http.MethodHead
+	post := r.Method == http.MethodPost
+	path := r.Path
+	group, rest, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	if group == "prometheus" || group == "graphite" {
+		path = strings.TrimPrefix(path, "/"+group)
+		group, _, _ = strings.Cut(rest, "/")
 	}
-	path := strings.TrimPrefix(r.Path, "/prometheus")
 	switch path {
-	case "/api/v1/push", "/api/v1/import", "/api/v1/import/native", "/api/v1/import/prometheus", "/api/v1/import/csv":
-		return true, r.Method == http.MethodPost
-	case "/api/v1/targets":
-		return true, r.Method == http.MethodGet // Served by vminsert's scraper.
-	case "/api/v1/export", "/api/v1/export/csv", "/api/v1/export/native", "/api/v1/series/count", "/api/v1/status/active_queries", "/api/v1/status/top_queries":
-		return false, r.Method == http.MethodPost || r.Method == http.MethodGet
+	case "/write", "/api/v2/write", "/api/v1/push", "/api/v1/import", "/api/v1/import/native", "/api/v1/import/prometheus", "/api/v1/import/csv":
+		return true, post
+	case "/ready", "/targets", "/api/v1/targets", "/influx/health", "/datadog/api/v1/validate", "/datadog/api/v1/validate/":
+		return true, read
+	case "/query", "/influx/query", "/newrelic":
+		return true, read || post
+	case "/api/v1/export", "/api/v1/export/csv", "/api/v1/export/native", "/api/v1/series/count",
+		"/api/v1/status/active_queries", "/api/v1/status/top_queries", "/api/v1/status/tsdb", "/federate":
+		return false, read || post
 	}
-	if job, found := strings.CutPrefix(path, "/api/v1/import/prometheus/metrics/job/"); found && job != "" && job[0] != '/' {
-		return true, r.Method == http.MethodPost || r.Method == http.MethodPut
+	switch group {
+	case "influx", "opentelemetry", "datadog", "newrelic":
+		return true, post
+	case "static":
+		return true, read
+	case "vmui", "graph", "functions":
+		return false, read
+	case "metrics", "render":
+		return false, read || post
+	}
+	if labels, found := strings.CutPrefix(path, "/api/v1/import/prometheus/metrics/"); found {
+		key, job, _ := strings.Cut(labels, "/")
+		validJob := (key == "job" || key == "job@base64") && job != "" && job[0] != '/'
+		return true, validJob && (post || r.Method == http.MethodPut)
 	}
 	if rest, found := strings.CutPrefix(path, "/api/v1/label/"); found {
 		name, suffix, _ := strings.Cut(rest, "/")
-		return false, r.Method == http.MethodPost && name != "" && suffix == "values"
+		return false, (read || post) && name != "" && suffix == "values"
 	}
 	return false, false
 }
