@@ -1213,7 +1213,7 @@ func (dq *DefaultQuery) fillText(ctx context.Context, name string, sqlGroups *[]
 				var err error
 				planItem.PlanText, err = plan.Decode(encodedPlan)
 				if err != nil {
-					log.Warn("failed to decode plan", zap.Error(err), zap.String("encoded plan", encodedPlan))
+					log.Warn("failed to decode plan", zap.Int("encoded_bytes", len(encodedPlan)))
 				}
 			}
 

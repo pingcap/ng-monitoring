@@ -1,6 +1,7 @@
 package http
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -46,10 +47,7 @@ func ServeHTTP(l *config.Log, listener net.Listener, docDB docdb.DocDB, vmAllowl
 			}
 		}()
 	}
-	ng.Use(gin.LoggerWithWriter(accessLog))
-
-	// recovery
-	ng.Use(gin.Recovery())
+	registerRequestLogging(ng, accessLog)
 
 	ng.Handle(http.MethodGet, "/health", func(g *gin.Context) {
 		g.JSON(http.StatusOK, Status{Health: true})
@@ -82,6 +80,23 @@ func ServeHTTP(l *config.Log, listener net.Listener, docDB docdb.DocDB, vmAllowl
 	if err = httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 		log.Warn("failed to serve http service", zap.Error(err))
 	}
+}
+
+func registerRequestLogging(ng *gin.Engine, accessLog io.Writer) {
+	// Keep the Gin access log columns, using the route template so request
+	// parameters, query strings and private error messages stay out of logs.
+	ng.Use(func(c *gin.Context) {
+		start := time.Now()
+		c.Next()
+		end := time.Now()
+		fmt.Fprintf(accessLog, "[GIN] %s | %3d | %13v | %15s | %-7s %q\n",
+			end.Format("2006/01/02 - 15:04:05"), c.Writer.Status(), end.Sub(start),
+			c.ClientIP(), c.Request.Method, c.FullPath())
+	})
+	ng.Use(gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, cause any) {
+		log.Error("NGM handler panic", zap.String("route", c.FullPath()), zap.String("type", fmt.Sprintf("%T", cause)), zap.Stack("stack"))
+		c.AbortWithStatus(http.StatusInternalServerError)
+	}))
 }
 
 func requireDashboardAuth(validateToken func(string) bool) gin.HandlerFunc {

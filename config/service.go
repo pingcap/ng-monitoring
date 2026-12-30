@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 
 	"github.com/pingcap/ng-monitoring/database/docdb"
 
@@ -65,6 +66,7 @@ func handleModifyConfig(c *gin.Context, docDB docdb.DocDB) error {
 }
 
 func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB docdb.DocDB) (err error) {
+	var changed []string
 	UpdateGlobalConfig(func(curCfg Config) (res Config) {
 		res = curCfg
 		var current []byte
@@ -88,10 +90,7 @@ func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB
 				continue
 			}
 			currentNested[k] = newValue
-			log.Info("handle continuous profiling config modify",
-				zap.String("name", k),
-				zap.Reflect("old-value", oldValue),
-				zap.Reflect("new-value", newValue))
+			changed = append(changed, k)
 		}
 
 		var data []byte
@@ -117,5 +116,8 @@ func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB
 		return err
 	}
 
-	return saveConfigIntoStorage(docDB)
+	err = saveConfigIntoStorage(docDB)
+	sort.Strings(changed)
+	log.Info("continuous profiling config update", zap.Strings("fields", changed), zap.Bool("saved", err == nil))
+	return err
 }

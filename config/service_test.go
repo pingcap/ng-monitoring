@@ -13,9 +13,12 @@ import (
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/procutil"
 	"github.com/gin-gonic/gin"
+	"github.com/pingcap/log"
 	"github.com/pingcap/ng-monitoring/database/docdb"
 	"github.com/pingcap/ng-monitoring/utils/testutil"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 type testSuite struct {
@@ -40,6 +43,62 @@ func (ts *testSuite) close(t *testing.T) {
 	require.NoError(t, err)
 	err = os.RemoveAll(ts.tmpDir)
 	require.NoError(t, err)
+}
+
+type failedConfigStore struct{ docdb.DocDB }
+
+func (failedConfigStore) SaveConfig(context.Context, map[string]string) error {
+	return io.ErrClosedPipe
+}
+
+func TestConfigLogRedaction(t *testing.T) {
+	t.Run("Genji", func(t *testing.T) {
+		db, err := docdb.NewGenjiDBFromGenji(testutil.NewGenjiDB(t, t.TempDir()))
+		require.NoError(t, err)
+		testConfigLogRedaction(t, db)
+	})
+	t.Run("SQLite", func(t *testing.T) {
+		db, err := docdb.NewSQLiteDB(t.TempDir(), true)
+		require.NoError(t, err)
+		testConfigLogRedaction(t, db)
+	})
+}
+
+func testConfigLogRedaction(t *testing.T, db docdb.DocDB) {
+	defer func() { require.NoError(t, db.Close()) }()
+	defer StoreGlobalConfig(GetGlobalConfig())
+	StoreGlobalConfig(GetDefaultConfig())
+	var buf bytes.Buffer
+	logger := zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&buf), zap.DebugLevel))
+	defer log.ReplaceGlobals(logger, &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.DebugLevel)})()
+
+	require.NoError(t, handleContinueProfilingConfigModify(map[string]any{"data_retention_seconds": 123457}, db))
+	StoreGlobalConfig(GetDefaultConfig())
+	require.NoError(t, LoadConfigFromStorage(context.Background(), db))
+	require.Equal(t, 123457, GetGlobalConfig().ContinueProfiling.DataRetentionSeconds)
+	require.NotContains(t, buf.String(), "123457")
+	require.Contains(t, buf.String(), `"fields":["data_retention_seconds"]`)
+	require.Contains(t, buf.String(), `"saved":true`)
+
+	buf.Reset()
+	update := map[string]any{"enable": true}
+	err := handleContinueProfilingConfigModify(update, failedConfigStore{db})
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Contains(t, buf.String(), `"fields":["enable"]`)
+	require.Contains(t, buf.String(), `"saved":false`)
+	require.NotContains(t, buf.String(), `"saved":true`)
+	require.NotContains(t, buf.String(), "123457")
+
+	// The failed save already updated memory, so an identical retry changes no fields.
+	buf.Reset()
+	require.NoError(t, handleContinueProfilingConfigModify(update, db))
+	require.Contains(t, buf.String(), `"saved":true`)
+	require.NotContains(t, buf.String(), `"saved":false`)
+	require.Contains(t, buf.String(), `"fields":[]`)
+	require.NotContains(t, buf.String(), "123457")
+	StoreGlobalConfig(GetDefaultConfig())
+	require.NoError(t, LoadConfigFromStorage(context.Background(), db))
+	require.True(t, GetGlobalConfig().ContinueProfiling.Enable)
 }
 
 func TestHTTPService(t *testing.T) {

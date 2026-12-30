@@ -71,7 +71,6 @@ func main() {
 
 	cfg.Log.InitDefaultLogger()
 	printer.PrintNGMInfo()
-	log.Info("config", zap.Any("config", cfg))
 
 	mustCreateDirs(cfg)
 

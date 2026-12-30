@@ -11,7 +11,10 @@ import (
 
 	"github.com/pingcap/ng-monitoring/database/docdb"
 
+	"github.com/pingcap/log"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestQueryCancellation(t *testing.T) {
@@ -272,4 +275,25 @@ func TestSummaryTypeScanLimitRetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+type invalidPlanDB struct{ summaryTestMetaDB }
+
+func (invalidPlanDB) QueryPlanMeta(context.Context, string) (string, string, error) {
+	return "", "invalid-encoded-plan-marker", nil
+}
+
+func TestPlanDecodeErrorRedacted(t *testing.T) {
+	core, entries := observer.New(zap.WarnLevel)
+	restore := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.WarnLevel)})
+	defer restore()
+	dq := &DefaultQuery{docDB: invalidPlanDB{}}
+	groups := []sqlGroup{{sqlDigest: "sql", planSeries: []planSeries{{planDigest: "plan"}}}}
+	var row RecordItem
+	require.NoError(t, dq.fillText(context.Background(), "cpu_time", &groups, func(item RecordItem) { row = item }))
+	require.Len(t, row.Plans, 1)
+	require.Empty(t, row.Plans[0].PlanText)
+	logs := entries.FilterMessage("failed to decode plan").All()
+	require.Len(t, logs, 1)
+	require.NotContains(t, fmt.Sprint(logs[0].ContextMap()), "invalid-encoded-plan-marker")
 }

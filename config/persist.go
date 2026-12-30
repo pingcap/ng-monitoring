@@ -31,19 +31,14 @@ func LoadConfigFromStorage(ctx context.Context, db docdb.DocDB) error {
 				}
 				if newCfg.Valid() {
 					res.ContinueProfiling = newCfg
+					log.Info("loaded config", zap.String("module", module))
 				} else {
-					log.Info("load invalid config",
-						zap.String("module", module),
-						zap.Reflect("module-config", newCfg))
+					log.Warn("invalid persisted profiling configuration")
 				}
 			default:
-				err = fmt.Errorf("unknow module config in storage, module: %v, config: %v", module, cfgStr)
+				err = fmt.Errorf("unknown stored module")
 				return
 			}
-			log.Info("load config from storage",
-				zap.String("module", module),
-				zap.String("module-config", cfgStr),
-				zap.Reflect("global-config", res))
 		}
 		return
 	})

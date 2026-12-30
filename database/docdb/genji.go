@@ -154,7 +154,6 @@ func (d *genjiDB) SaveConfig(ctx context.Context, cfg map[string]string) error {
 		if err != nil {
 			return err
 		}
-		log.Info("save config into storage", zap.String("module", module), zap.String("config", data))
 	}
 	return nil
 }
