@@ -9,11 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
+	// Register the same queue and query duration flags as the embedded server.
+	_ "github.com/pingcap/ng-monitoring/database/timeseries"
 
-	// Registers the search.maxQueueDuration flag so the production lookup
-	// below can be verified against flag.CommandLine.
-	_ "github.com/VictoriaMetrics/VictoriaMetrics/app/vmselect"
+	"github.com/stretchr/testify/require"
 )
 
 // TestSummaryQueueWaitTimeoutReadsCommandLine checks the production read

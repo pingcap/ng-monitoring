@@ -124,7 +124,7 @@ func writeSummarySamples(lines string) error {
 	if w.Code != http.StatusNoContent {
 		return fmt.Errorf("sample import returned HTTP %d: %s", w.Code, w.Body.String())
 	}
-	vmstorage.Storage.DebugFlush()
+	vmstorage.DebugFlush()
 	return nil
 }
 
