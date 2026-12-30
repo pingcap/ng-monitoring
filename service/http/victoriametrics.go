@@ -60,13 +60,26 @@ var supportedHTTPMethods = map[string]struct{}{
 
 // Route optional data APIs directly to their owner. Never dispatch to
 // embedded storage administration, even for a locally supplied allowlist.
-func extraRoute(r VictoriaMetricsRoute) (write, ok bool) {
+func extraRoute(r VictoriaMetricsRoute) (useInsert, ok bool) {
+	switch r.Path {
+	case "/write", "/api/v2/write", "/opentelemetry/v1/metrics":
+		return true, r.Method == http.MethodPost
+	}
 	path := strings.TrimPrefix(r.Path, "/prometheus")
 	switch path {
-	case "/api/v1/import", "/api/v1/import/native", "/api/v1/import/prometheus", "/api/v1/import/csv":
+	case "/api/v1/push", "/api/v1/import", "/api/v1/import/native", "/api/v1/import/prometheus", "/api/v1/import/csv":
 		return true, r.Method == http.MethodPost
+	case "/api/v1/targets":
+		return true, r.Method == http.MethodGet // Served by vminsert's scraper.
 	case "/api/v1/export", "/api/v1/export/csv", "/api/v1/export/native", "/api/v1/series/count", "/api/v1/status/active_queries", "/api/v1/status/top_queries":
 		return false, r.Method == http.MethodPost || r.Method == http.MethodGet
+	}
+	if job, found := strings.CutPrefix(path, "/api/v1/import/prometheus/metrics/job/"); found && job != "" && job[0] != '/' {
+		return true, r.Method == http.MethodPost || r.Method == http.MethodPut
+	}
+	if rest, found := strings.CutPrefix(path, "/api/v1/label/"); found {
+		name, suffix, _ := strings.Cut(rest, "/")
+		return false, r.Method == http.MethodPost && name != "" && suffix == "values"
 	}
 	return false, false
 }
@@ -165,7 +178,7 @@ func registerVictoriaMetricsRoutesWithHandlers(
 	router.NoRoute(func(c *gin.Context) {
 		route := VictoriaMetricsRoute{Method: c.Request.Method, Path: c.Request.URL.Path}
 		if _, ok := additionalRoutes[route]; allowlist.AllowAll || ok {
-			write, allowed := extraRoute(route)
+			useInsert, allowed := extraRoute(route)
 			if !allowed {
 				c.String(http.StatusNotFound, "404 page not found")
 				return
@@ -173,7 +186,7 @@ func registerVictoriaMetricsRoutesWithHandlers(
 			// Gin initializes NoRoute responses with a 404 status before invoking
 			// this handler. Reset it so VictoriaMetrics can set the final status.
 			c.Writer.WriteHeader(http.StatusOK)
-			if write {
+			if useInsert {
 				insertHandler(c)
 			} else {
 				selectHandler(c)

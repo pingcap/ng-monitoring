@@ -86,7 +86,7 @@ func testConfigAccess(t *testing.T, level zapcore.Level) {
 	send("private-read", "authorized", "application/json", strings.Repeat("a", 65537), 413)
 	require.Zero(t, db.writes)
 	require.False(t, config.GetGlobalConfig().ContinueProfiling.Enable)
-	send("private-read", "authorized", "application/json", valid, 200)
+	send("private-read", "authorized", "Application/JSON; charset=UTF-8", valid, 200)
 	db.err = errors.New("storage failure")
 	send("private-read", "authorized", "application/json", valid, 503)
 	send("private-read", "authorized", "application/json", valid, 500)

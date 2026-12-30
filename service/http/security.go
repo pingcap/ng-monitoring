@@ -63,7 +63,7 @@ func requireConfigWrite(validate func(string) bool, consume ConfigGrantConsumer)
 			return
 		}
 		id = c.GetHeader(requestHeader)
-		if c.ContentType() != "application/json" {
+		if !strings.EqualFold(c.ContentType(), "application/json") {
 			c.AbortWithStatus(http.StatusUnsupportedMediaType)
 			return
 		}
