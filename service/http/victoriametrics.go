@@ -8,6 +8,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/VictoriaMetrics/VictoriaMetrics/app/vminsert"
 	"github.com/VictoriaMetrics/VictoriaMetrics/app/vmselect"
+	"github.com/VictoriaMetrics/VictoriaMetrics/app/vmstorage"
 	"github.com/gin-gonic/gin"
 	"github.com/pingcap/log"
 )
@@ -56,51 +57,6 @@ var supportedHTTPMethods = map[string]struct{}{
 	http.MethodPost:    {},
 	http.MethodPut:     {},
 	http.MethodTrace:   {},
-}
-
-// Match the local allowlist before resolving VM aliases. Delegate data-only
-// protocol families to VM. Shared namespaces also contain admin operations,
-// so only forward specific data paths there. Never fall back to vmstorage.
-func extraRoute(r VictoriaMetricsRoute) (useInsert, ok bool) {
-	read := r.Method == http.MethodGet || r.Method == http.MethodHead
-	post := r.Method == http.MethodPost
-	path := r.Path
-	group, rest, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
-	if group == "prometheus" || group == "graphite" {
-		path = strings.TrimPrefix(path, "/"+group)
-		group, _, _ = strings.Cut(rest, "/")
-	}
-	switch path {
-	case "/write", "/api/v2/write", "/api/v1/push", "/api/v1/import", "/api/v1/import/native", "/api/v1/import/prometheus", "/api/v1/import/csv":
-		return true, post
-	case "/ready", "/targets", "/api/v1/targets", "/influx/health", "/datadog/api/v1/validate", "/datadog/api/v1/validate/":
-		return true, read
-	case "/query", "/influx/query", "/newrelic":
-		return true, read || post
-	case "/api/v1/export", "/api/v1/export/csv", "/api/v1/export/native", "/api/v1/series/count",
-		"/api/v1/status/active_queries", "/api/v1/status/top_queries", "/api/v1/status/tsdb", "/federate":
-		return false, read || post
-	}
-	switch group {
-	case "influx", "opentelemetry", "datadog", "newrelic":
-		return true, post
-	case "static":
-		return true, read
-	case "vmui", "graph", "functions":
-		return false, read
-	case "metrics", "render":
-		return false, read || post
-	}
-	if labels, found := strings.CutPrefix(path, "/api/v1/import/prometheus/metrics/"); found {
-		key, job, _ := strings.Cut(labels, "/")
-		validJob := (key == "job" || key == "job@base64") && job != "" && job[0] != '/'
-		return true, validJob && (post || r.Method == http.MethodPut)
-	}
-	if rest, found := strings.CutPrefix(path, "/api/v1/label/"); found {
-		name, suffix, _ := strings.Cut(rest, "/")
-		return false, (read || post) && name != "" && suffix == "values"
-	}
-	return false, false
 }
 
 func LoadVictoriaMetricsAllowlist(fileName string) (VictoriaMetricsAllowlist, error) {
@@ -154,21 +110,22 @@ func LoadVictoriaMetricsAllowlist(fileName string) (VictoriaMetricsAllowlist, er
 }
 
 // registerVictoriaMetricsRoutes exposes the built-in Prometheus-compatible API
-// plus supported data routes from the optional allowlist. Even a wildcard
-// must never forward requests to embedded storage administration.
+// plus exact routes from the optional local allowlist. Unknown paths remain 404
+// unless the operator explicitly opts into the legacy unrestricted fallback.
 func registerVictoriaMetricsRoutes(router *gin.Engine, allowlist VictoriaMetricsAllowlist) {
 	registerVictoriaMetricsRoutesWithHandlers(
 		router,
 		allowlist,
 		handleVictoriaMetricsInsert,
 		handleVictoriaMetricsSelect,
+		handleVictoriaMetricsFallback,
 	)
 }
 
 func registerVictoriaMetricsRoutesWithHandlers(
 	router *gin.Engine,
 	allowlist VictoriaMetricsAllowlist,
-	insertHandler, selectHandler gin.HandlerFunc,
+	insertHandler, selectHandler, fallbackHandler gin.HandlerFunc,
 ) {
 	for _, prefix := range []string{"", "/prometheus"} {
 		router.Handle(http.MethodPost, prefix+"/api/v1/write", insertHandler)
@@ -187,7 +144,7 @@ func registerVictoriaMetricsRoutesWithHandlers(
 	}
 
 	if allowlist.AllowAll {
-		log.Warn("VictoriaMetrics wildcard now enables only supported data APIs")
+		log.Warn("VictoriaMetrics wildcard HTTP API allowlist is enabled; all APIs handled by embedded VictoriaMetrics components are exposed")
 	}
 
 	additionalRoutes := make(map[VictoriaMetricsRoute]struct{}, len(allowlist.Routes))
@@ -197,19 +154,10 @@ func registerVictoriaMetricsRoutesWithHandlers(
 	router.NoRoute(func(c *gin.Context) {
 		route := VictoriaMetricsRoute{Method: c.Request.Method, Path: c.Request.URL.Path}
 		if _, ok := additionalRoutes[route]; allowlist.AllowAll || ok {
-			useInsert, allowed := extraRoute(route)
-			if !allowed {
-				c.String(http.StatusNotFound, "404 page not found")
-				return
-			}
 			// Gin initializes NoRoute responses with a 404 status before invoking
 			// this handler. Reset it so VictoriaMetrics can set the final status.
 			c.Writer.WriteHeader(http.StatusOK)
-			if useInsert {
-				insertHandler(c)
-			} else {
-				selectHandler(c)
-			}
+			fallbackHandler(c)
 			return
 		}
 		c.String(http.StatusNotFound, "404 page not found")
@@ -222,6 +170,19 @@ func handleVictoriaMetricsInsert(c *gin.Context) {
 
 func handleVictoriaMetricsSelect(c *gin.Context) {
 	handleVictoriaMetricsRequest(c, vmselect.RequestHandler)
+}
+
+func handleVictoriaMetricsFallback(c *gin.Context) {
+	for _, handler := range []victoriaMetricsRequestHandler{
+		vminsert.RequestHandler,
+		vmselect.RequestHandler,
+		vmstorage.RequestHandler,
+	} {
+		if handler(c.Writer, c.Request) {
+			return
+		}
+	}
+	c.String(http.StatusNotFound, "404 page not found")
 }
 
 func handleVictoriaMetricsRequest(c *gin.Context, handler victoriaMetricsRequestHandler) {

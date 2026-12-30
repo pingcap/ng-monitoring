@@ -1,14 +1,12 @@
-# Optional data routes. Built-in rules remain active.
-# A legacy "*" enables only supported data extensions. Storage administration
-# and unknown paths return 404 even if explicitly listed.
-# Use the actual request method and full path, including any protocol prefix,
-# encoded job name or grouping labels. A rule does not include subpaths.
-# For VMUI and targets pages, list the required assets and API calls too.
+# Additional VictoriaMetrics HTTP API routes to expose through ng-monitoring.
+# These routes are added to the built-in Prometheus-compatible allowlist.
 routes = [
-  # "GET /api/v1/export",
-  # "POST /api/v1/import/prometheus",
-  # "PUT /api/v1/import/prometheus/metrics/job/example",
-  # "POST /influx/api/v2/write",
-  # "POST /opentelemetry/api/v1/push",
-  # "GET /ready",
+  # "GET /api/v1/example",
+  # "POST /api/v1/example",
 ]
+
+# Use a single "*" entry to allow every path handled by the embedded
+# VictoriaMetrics components. This restores the legacy unrestricted fallback
+# and can expose destructive administrative APIs. Use it only when compatibility
+# is more important than API isolation.
+# routes = ["*"]

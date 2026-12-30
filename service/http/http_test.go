@@ -14,7 +14,7 @@ import (
 func TestVictoriaMetricsAllowlist(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	registerVictoriaMetricsRoutesWithHandlers(router, VictoriaMetricsAllowlist{}, successHandler, successHandler)
+	registerVictoriaMetricsRoutesWithHandlers(router, VictoriaMetricsAllowlist{}, successHandler, successHandler, successHandler)
 
 	allowed := []struct {
 		method string
@@ -96,7 +96,7 @@ func TestRequireDashboardAuthFailsClosed(t *testing.T) {
 func TestVictoriaMetricsRejectsUnlistedAPIs(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	registerVictoriaMetricsRoutesWithHandlers(router, VictoriaMetricsAllowlist{}, successHandler, successHandler)
+	registerVictoriaMetricsRoutesWithHandlers(router, VictoriaMetricsAllowlist{}, successHandler, successHandler, successHandler)
 
 	rejected := []struct {
 		method string
@@ -131,13 +131,26 @@ func TestVictoriaMetricsAdditionalAllowlist(t *testing.T) {
 	router := gin.New()
 	registerVictoriaMetricsRoutesWithHandlers(router, VictoriaMetricsAllowlist{
 		Routes: []VictoriaMetricsRoute{
-			{Method: http.MethodGet, Path: "/api/v1/export"},
+			{Method: http.MethodGet, Path: "/api/v1/extra"},
 		},
-	}, successHandler, writeOnlyHandler)
+	}, successHandler, successHandler, writeOnlyHandler)
 
-	require.Equal(t, http.StatusOK, performRequest(router, http.MethodGet, "/api/v1/export").Code)
-	require.Equal(t, http.StatusNotFound, performRequest(router, http.MethodPost, "/api/v1/export").Code)
-	require.Equal(t, http.StatusNotFound, performRequest(router, http.MethodGet, "/api/v1/import").Code)
+	require.Equal(t, http.StatusOK, performRequest(router, http.MethodGet, "/api/v1/extra").Code)
+	require.Equal(t, http.StatusNotFound, performRequest(router, http.MethodPost, "/api/v1/extra").Code)
+	require.Equal(t, http.StatusNotFound, performRequest(router, http.MethodGet, "/api/v1/other").Code)
+}
+
+func TestVictoriaMetricsWildcardAllowlist(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/health", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+	registerVictoriaMetricsRoutesWithHandlers(router, VictoriaMetricsAllowlist{AllowAll: true}, successHandler, successHandler, successHandler)
+
+	require.Equal(t, http.StatusNoContent, performRequest(router, http.MethodPost, "/api/v1/admin/tsdb/delete_series").Code)
+	require.Equal(t, http.StatusNoContent, performRequest(router, http.MethodGet, "/unknown").Code)
+	require.Equal(t, http.StatusOK, performRequest(router, http.MethodGet, "/health").Code)
 }
 
 func TestLoadVictoriaMetricsAllowlist(t *testing.T) {
