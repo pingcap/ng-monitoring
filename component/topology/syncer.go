@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/ng-monitoring/component/domain"
@@ -41,7 +40,6 @@ type TopologySyncer struct {
 	topologySession     *concurrency.Session
 	serverInfo          *ServerInfo
 	serverInfoPublished bool
-	grantClient         atomic.Pointer[clientv3.Client]
 	dashboardAuth       *dashboardAuthTokens
 	ctx                 context.Context
 	cancel              context.CancelFunc
@@ -142,7 +140,7 @@ func (s *TopologySyncer) storeServerAndTopologyInfo() error {
 		return fmt.Errorf("rotate dashboard authentication token: %w", err)
 	}
 	info := *s.serverInfo
-	info.DashboardAuth = &DashboardAuthInfo{Scheme: dashboardAuthScheme, Token: token, ConfigWrite: "grant-v1"}
+	info.DashboardAuth = &DashboardAuthInfo{Scheme: dashboardAuthScheme, Token: token}
 	infoBuf, err := json.Marshal(&info)
 	if err != nil {
 		return err
@@ -161,8 +159,6 @@ func (s *TopologySyncer) storeServerAndTopologyInfo() error {
 	if err != nil {
 		return err
 	}
-	// Only consume grants through the client that published this capability.
-	s.grantClient.Store(etcdCli)
 	s.dashboardAuth.published(token, time.Now())
 	s.serverInfoPublished = true
 	return nil
@@ -305,9 +301,8 @@ type ServerInfo struct {
 }
 
 type DashboardAuthInfo struct {
-	ConfigWrite string `json:"config_write,omitempty"`
-	Scheme      string `json:"scheme"`
-	Token       string `json:"token"`
+	Scheme string `json:"scheme"`
+	Token  string `json:"token"`
 }
 
 func getServerInfo() *ServerInfo {

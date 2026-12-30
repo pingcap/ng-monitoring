@@ -4,18 +4,19 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"sort"
 
 	"github.com/pingcap/ng-monitoring/database/docdb"
 
 	"github.com/gin-gonic/gin"
+	"github.com/pingcap/log"
+	"go.uber.org/zap"
 )
 
-func HTTPService(g, write *gin.RouterGroup, docDB docdb.DocDB) {
+func HTTPService(g *gin.RouterGroup, docDB docdb.DocDB) {
 	g.GET("", handleGetConfig(docDB))
-	write.POST("", handlePostConfig(docDB))
+	g.POST("", handlePostConfig(docDB))
 }
 
 func handleGetConfig(docDB docdb.DocDB) gin.HandlerFunc {
@@ -27,7 +28,6 @@ func handleGetConfig(docDB docdb.DocDB) gin.HandlerFunc {
 
 func handlePostConfig(docDB docdb.DocDB) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.Set("ngm.config.result", "rejected")
 		err := handleModifyConfig(c, docDB)
 		if err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{
@@ -44,12 +44,8 @@ func handlePostConfig(docDB docdb.DocDB) gin.HandlerFunc {
 
 func handleModifyConfig(c *gin.Context, docDB docdb.DocDB) error {
 	var reqNested map[string]interface{}
-	decoder := json.NewDecoder(c.Request.Body)
-	if err := decoder.Decode(&reqNested); err != nil {
+	if err := json.NewDecoder(c.Request.Body).Decode(&reqNested); err != nil {
 		return err
-	}
-	if len(reqNested) != 1 || decoder.Decode(new(any)) != io.EOF {
-		return fmt.Errorf("expected one configuration module")
 	}
 	for k, v := range reqNested {
 		switch k {
@@ -58,21 +54,7 @@ func handleModifyConfig(c *gin.Context, docDB docdb.DocDB) error {
 			if !ok {
 				return fmt.Errorf("%v config value is invalid: %v", k, v)
 			}
-			fields := make([]string, 0, len(m))
-			for key := range m {
-				switch key {
-				case "enable", "profile_seconds", "interval_seconds", "timeout_seconds", "data_retention_seconds":
-					if m[key] == nil {
-						return fmt.Errorf("missing value for %s", key)
-					}
-				default:
-					return fmt.Errorf("unknown config field")
-				}
-				fields = append(fields, key)
-			}
-			sort.Strings(fields)
-			c.Set("ngm.config.fields", fields)
-			err := handleContinueProfilingConfigModify(m, docDB, c)
+			err := handleContinueProfilingConfigModify(m, docDB)
 			if err != nil {
 				return err
 			}
@@ -83,7 +65,8 @@ func handleModifyConfig(c *gin.Context, docDB docdb.DocDB) error {
 	return nil
 }
 
-func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB docdb.DocDB, c *gin.Context) (err error) {
+func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB docdb.DocDB) (err error) {
+	var changed []string
 	UpdateGlobalConfig(func(curCfg Config) (res Config) {
 		res = curCfg
 		var current []byte
@@ -107,6 +90,7 @@ func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB
 				continue
 			}
 			currentNested[k] = newValue
+			changed = append(changed, k)
 		}
 
 		var data []byte
@@ -132,12 +116,10 @@ func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB
 		return err
 	}
 
-	// After publication, a client disconnect must not cancel persistence.
-	c.Set("ngm.config.result", "published_save_unknown")
-	if err := saveConfigIntoStorage(docDB); err != nil {
-		c.Set("ngm.config.result", "published_save_failed")
-		return err
+	err = saveConfigIntoStorage(docDB)
+	if len(changed) > 0 || err != nil {
+		sort.Strings(changed)
+		log.Info("continuous profiling config update", zap.Strings("fields", changed), zap.Bool("saved", err == nil))
 	}
-	c.Set("ngm.config.result", "published_saved")
-	return nil
+	return err
 }

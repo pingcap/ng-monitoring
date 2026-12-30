@@ -6,7 +6,6 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
-	"os"
 	"path"
 	"runtime"
 	"strconv"
@@ -67,9 +66,6 @@ type genjiDB struct {
 func NewGenjiDB(ctx context.Context, cfg *GenjiConfig) (DocDB, error) {
 	badger.DefaultIteratorOptions.PrefetchValues = false
 	dataPath := path.Join(cfg.Path, "docdb")
-	if err := os.MkdirAll(dataPath, 0700); err != nil {
-		return nil, err
-	}
 	l, _ := initLogger(cfg.LogPath, cfg.LogLevel, cfg.LogFileConfig)
 	var opts badger.Options
 	if cfg.BadgerConfig.LSMOnly {
@@ -158,7 +154,6 @@ func (d *genjiDB) SaveConfig(ctx context.Context, cfg map[string]string) error {
 		if err != nil {
 			return err
 		}
-		log.Debug("saved module config", zap.String("module", module))
 	}
 	return nil
 }

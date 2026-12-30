@@ -13,9 +13,12 @@ import (
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/procutil"
 	"github.com/gin-gonic/gin"
+	"github.com/pingcap/log"
 	"github.com/pingcap/ng-monitoring/database/docdb"
 	"github.com/pingcap/ng-monitoring/utils/testutil"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 type testSuite struct {
@@ -40,6 +43,37 @@ func (ts *testSuite) close(t *testing.T) {
 	require.NoError(t, err)
 	err = os.RemoveAll(ts.tmpDir)
 	require.NoError(t, err)
+}
+
+type failedConfigStore struct{ docdb.DocDB }
+
+func (failedConfigStore) SaveConfig(context.Context, map[string]string) error {
+	return io.ErrClosedPipe
+}
+
+func TestConfigLogRedaction(t *testing.T) {
+	defer StoreGlobalConfig(GetGlobalConfig())
+	ts := testSuite{}
+	ts.setup(t)
+	defer ts.close(t)
+	var buf bytes.Buffer
+	logger := zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&buf), zap.DebugLevel))
+	defer log.ReplaceGlobals(logger, &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.DebugLevel)})()
+
+	require.NoError(t, handleContinueProfilingConfigModify(map[string]any{"data_retention_seconds": 123457}, ts.db))
+	StoreGlobalConfig(GetDefaultConfig())
+	require.NoError(t, LoadConfigFromStorage(context.Background(), ts.db))
+	require.Equal(t, 123457, GetGlobalConfig().ContinueProfiling.DataRetentionSeconds)
+	require.NotContains(t, buf.String(), "123457")
+	require.Contains(t, buf.String(), `"fields":["data_retention_seconds"]`)
+	require.Contains(t, buf.String(), `"saved":true`)
+
+	buf.Reset()
+	err := handleContinueProfilingConfigModify(map[string]any{"enable": true}, failedConfigStore{})
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Contains(t, buf.String(), `"fields":["enable"]`)
+	require.Contains(t, buf.String(), `"saved":false`)
+	require.NotContains(t, buf.String(), `"saved":true`)
 }
 
 func TestHTTPService(t *testing.T) {
@@ -164,7 +198,7 @@ func setupHTTPService(t *testing.T, docDB docdb.DocDB) string {
 
 	ng.Use(gin.Recovery())
 	configGroup := ng.Group("/config")
-	HTTPService(configGroup, configGroup, docDB)
+	HTTPService(configGroup, docDB)
 	httpServer := &http.Server{Handler: ng}
 
 	go func() {

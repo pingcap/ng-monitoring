@@ -9,9 +9,9 @@ to the HTTP listener.
 
 The topology keeper checks for rotation on its normal refresh cycle, currently
 every 30 seconds. A replacement is due 24 hours after process startup or the last
-confirmed rotation. The `token-v1` scheme, etcd key and HTTP header remain
-compatible for reads. Saving configuration also requires a single-use grant.
-Upgrade Dashboard before NGM. See [configuration access](../../README.md#configuration-access).
+confirmed rotation. The `token-v1` scheme, etcd key, JSON fields, and HTTP header
+remain unchanged. Dashboard versions that already consume `token-v1` do not need
+a protocol update.
 
 Rotation follows this sequence:
 

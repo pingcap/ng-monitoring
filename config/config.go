@@ -15,7 +15,6 @@ import (
 
 	"github.com/pingcap/ng-monitoring/database/docdb"
 	"github.com/pingcap/ng-monitoring/utils"
-	"github.com/pingcap/ng-monitoring/utils/logutil"
 
 	"github.com/BurntSushi/toml"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/procutil"
@@ -264,7 +263,6 @@ type Go struct {
 }
 
 type HTTPConfig struct {
-	PProfTokenFile               string `toml:"pprof-token-file" json:"-"`
 	VictoriaMetricsAllowlistFile string `toml:"victoria-metrics-allowlist-file" json:"victoria_metrics_allowlist_file"`
 }
 
@@ -352,9 +350,6 @@ func (l *Log) InitDefaultLogger() {
 	cfg := &log.Config{Level: strings.ToLower(l.Level)}
 	if l.Path != "" {
 		cfg.File = l.FileLogConfig(path.Join(l.Path, "ng.log"))
-		if err := logutil.PrepareLogFile(cfg.File.Filename); err != nil {
-			stdlog.Fatalf("Failed to open log: %v", err)
-		}
 	}
 
 	logger, p, err := log.InitLogger(cfg)

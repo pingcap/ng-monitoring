@@ -44,7 +44,6 @@ func TestDashboardAuthTopologyPublication(t *testing.T) {
 		require.NoError(t, json.Unmarshal(response.Kvs[0].Value, &info))
 		require.NotNil(t, info.DashboardAuth)
 		require.Equal(t, dashboardAuthScheme, info.DashboardAuth.Scheme)
-		require.Equal(t, "grant-v1", info.DashboardAuth.ConfigWrite)
 		return info, response.Kvs[0].ModRevision
 	}
 	info, initialRevision := readInfo()

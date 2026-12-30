@@ -6,8 +6,6 @@ address = "0.0.0.0:12020"
 advertise-address = "0.0.0.0:12020"
 
 [http]
-# Optional separate bearer token for loopback diagnostics only. Disabled by default.
-# pprof-token-file = "/path/to/diagnostic-token"
 # Optional path to a VictoriaMetrics HTTP API allowlist file. The file is loaded
 # once during startup and its routes are added to the built-in Prometheus-compatible
 # allowlist. See victoria-metrics-allowlist.toml.example for the file format.

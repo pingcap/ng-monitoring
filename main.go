@@ -5,7 +5,6 @@ import (
 	"fmt"
 	stdlog "log"
 	"os"
-	"path/filepath"
 	"runtime/debug"
 
 	"github.com/pingcap/ng-monitoring/component/conprof"
@@ -70,13 +69,11 @@ func main() {
 		debug.SetMemoryLimit(cfg.Go.MemoryLimit)
 	}
 
-	mustCreateDirs(cfg)
 	cfg.Log.InitDefaultLogger()
 	printer.PrintNGMInfo()
 
-	if err := os.MkdirAll(filepath.Join(cfg.Storage.Path, "tsdb"), 0700); err != nil {
-		log.Fatal("Failed to create tsdb directory", zap.Error(err))
-	}
+	mustCreateDirs(cfg)
+
 	database.Init(cfg)
 	defer database.Stop()
 
@@ -131,7 +128,7 @@ func main() {
 	}
 	defer conprof.Stop()
 
-	service.Init(cfg, docDB, topology.ValidateDashboardAuthToken, topology.ConsumeConfigWrite)
+	service.Init(cfg, docDB, topology.ValidateDashboardAuthToken)
 	defer service.Stop()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -163,12 +160,12 @@ func overrideConfig(config *config.Config) {
 
 func mustCreateDirs(config *config.Config) {
 	if config.Log.Path != "" {
-		if err := os.MkdirAll(config.Log.Path, 0700); err != nil {
+		if err := os.MkdirAll(config.Log.Path, os.ModePerm); err != nil {
 			log.Fatal("failed to init log path", zap.Error(err))
 		}
 	}
 
-	if err := os.MkdirAll(config.Storage.Path, 0700); err != nil {
+	if err := os.MkdirAll(config.Storage.Path, os.ModePerm); err != nil {
 		log.Fatal("failed to init storage path", zap.Error(err))
 	}
 }

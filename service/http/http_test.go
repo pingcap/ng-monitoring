@@ -1,6 +1,8 @@
 package http
 
 import (
+	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -8,8 +10,34 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/pingcap/log"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
+
+func TestRequestLogRedaction(t *testing.T) {
+	var buf bytes.Buffer
+	logger := zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&buf), zap.ErrorLevel))
+	defer log.ReplaceGlobals(logger, &log.ZapProperties{Level: zap.NewAtomicLevelAt(zap.ErrorLevel)})()
+	router := gin.New()
+	registerRequestLogging(router, &buf)
+	router.GET("/profile/:id", func(c *gin.Context) {
+		require.Equal(t, "private-query", c.Query("token"))
+		require.Equal(t, "private-header", c.GetHeader(DashboardAuthHeader))
+		_ = c.Error(errors.New("private-error"))
+		panic("private-panic")
+	})
+	req := httptest.NewRequest(http.MethodGet, "/profile/private-id?token=private-query", nil)
+	req.Header.Set(DashboardAuthHeader, "private-header")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	require.Contains(t, buf.String(), "/profile/:id")
+	require.Contains(t, buf.String(), "500")
+	require.Contains(t, buf.String(), "NGM handler panic")
+	require.NotContains(t, buf.String(), "private-")
+}
 
 func TestVictoriaMetricsAllowlist(t *testing.T) {
 	gin.SetMode(gin.TestMode)

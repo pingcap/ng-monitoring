@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
-	"os"
 	"path"
 	"time"
 
@@ -25,13 +24,6 @@ type sqliteDB struct {
 
 func NewSQLiteDB(dbPath string, useWAL bool) (DocDB, error) {
 	dbPath = path.Join(dbPath, "ng-sqlite.db")
-	file, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err = file.Close(); err != nil {
-		return nil, err
-	}
 	db, err := sql.Open("sqlite3", dbPath)
 	if err != nil {
 		log.Fatal("failed to open sqlite db", zap.String("path", dbPath), zap.Error(err))
@@ -90,7 +82,6 @@ func (d *sqliteDB) SaveConfig(ctx context.Context, cfg map[string]string) error 
 		if err != nil {
 			return err
 		}
-		log.Debug("saved module config", zap.String("module", module))
 	}
 	return nil
 }

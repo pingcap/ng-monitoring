@@ -256,7 +256,7 @@ func TestConfigValid(t *testing.T) {
 	require.Equal(t, logCfg.valid().Error(), "log max-days should be greater than or equal to 0")
 	logCfg = Log{Path: "log", Level: "INFO", MaxBackups: -1}
 	require.Equal(t, logCfg.valid().Error(), "log max-backups should be greater than or equal to 0")
-	logCfg = Log{Path: t.TempDir(), Level: "INFO"}
+	logCfg = Log{Path: "log", Level: "INFO"}
 	require.Equal(t, logCfg.valid(), nil)
 	logCfg.InitDefaultLogger()
 	// Test Storage

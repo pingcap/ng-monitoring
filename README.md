@@ -145,37 +145,3 @@ does not revoke the current token.
 <!-- VERSION_PLACEHOLDER: v8.1.0-alpha -->
 
 <!-- VERSION_PLACEHOLDER: v8.2.0-alpha -->
-
-## Configuration access
-
-Upgrade Dashboard (including embedded copies in PD) before NGM. Roll back NGM
-first. No new TLS settings are required. Keep the existing network protections
-for HTTP, the monitoring endpoints and etcd. This change does not add encryption.
-
-- Dashboard checks the user's write privilege before issuing a 30-second
-  grant for one configuration POST. NGM consumes it atomically. Queries,
-  downloads and scrapes use no grants. See [the API examples](component/conprof/README.md).
-- Check every PD instance that can serve Dashboard. A Dashboard without
-  `token-v1` support (including the one in PD v8.5.7) cannot read Top SQL or
-  download profiles from an upgraded NGM. A client with just the topology
-  token can read but gets 403 on configuration changes. Move scripts that
-  change settings to Dashboard's authenticated JSON endpoint.
-  After switching NGM, allow Dashboard's five-second discovery cache to
-  expire before checking reads. A request using stale credentials may
-  return 502 and invalidate the cache. Check the live settings before
-  repeating a configuration change.
-- The trust boundary includes PD's etcd. Restrict the prefix
-  `/ng-monitoring/config-writes/` to trusted services. Dashboard needs lease
-  creation and put access. NGM needs read and delete access. Check any custom
-  ACLs before deployment. An unavailable authorization service blocks writes.
-  Correlate logs by `request_id`. Configuration audits retain their INFO
-  severity even at WARN or ERROR. Include these events in log collection.
-  On a persistence error, check both the live and saved values before retrying.
-- NGM's own pprof is disabled by default. To use it locally, set
-  `http.pprof-token-file` to a private file containing a separate high-entropy
-  token (at least 32 bytes). Restart NGM and send that bearer token over
-  loopback. Do not expose this route through a local proxy. Collection from
-  TiDB, TiKV and PD uses separate endpoints.
-- Newly created private directories, SQLite files and logs use restrictive
-  permissions. Check any cross-user log shipping and backup access. Existing
-  files retain their modes.

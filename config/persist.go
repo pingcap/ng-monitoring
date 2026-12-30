@@ -31,6 +31,7 @@ func LoadConfigFromStorage(ctx context.Context, db docdb.DocDB) error {
 				}
 				if newCfg.Valid() {
 					res.ContinueProfiling = newCfg
+					log.Info("loaded config", zap.String("module", module))
 				} else {
 					log.Warn("invalid persisted profiling configuration")
 				}
@@ -38,7 +39,6 @@ func LoadConfigFromStorage(ctx context.Context, db docdb.DocDB) error {
 				err = fmt.Errorf("unknown stored module")
 				return
 			}
-			log.Info("loaded config", zap.String("module", module))
 		}
 		return
 	})

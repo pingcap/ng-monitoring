@@ -28,8 +28,7 @@ var (
 
 const DashboardAuthHeader = "X-Ng-Monitoring-Dashboard-Token"
 
-func ServeHTTP(cfg *config.Config, listener net.Listener, docDB docdb.DocDB, vmAllowlist VictoriaMetricsAllowlist, validateDashboardToken func(string) bool, consume ConfigGrantConsumer) {
-	l := &cfg.Log
+func ServeHTTP(l *config.Log, listener net.Listener, docDB docdb.DocDB, vmAllowlist VictoriaMetricsAllowlist, validateDashboardToken func(string) bool) {
 	gin.SetMode(gin.ReleaseMode)
 	ng := gin.New()
 
@@ -48,38 +47,22 @@ func ServeHTTP(cfg *config.Config, listener net.Listener, docDB docdb.DocDB, vmA
 			}
 		}()
 	}
-	ng.Use(gin.LoggerWithConfig(gin.LoggerConfig{Output: accessLog, Formatter: func(p gin.LogFormatterParams) string {
-		return fmt.Sprintf("%s %s %s %d %s\n", p.TimeStamp.UTC().Format(time.RFC3339), p.Method, p.Request.URL.EscapedPath(), p.StatusCode, p.Latency)
-	}}))
-	ng.Use(gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, cause any) {
-		log.Error("NGM handler panic", zap.String("type", fmt.Sprintf("%T", cause)), zap.String("route", c.FullPath()))
-		c.AbortWithStatus(http.StatusInternalServerError)
-	}))
-	registerRoutes(ng, docDB, vmAllowlist, validateDashboardToken, consume, cfg.HTTP.PProfTokenFile)
-	httpServer = &http.Server{
-		Handler:           ng,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-	if err = httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
-		log.Warn("failed to serve http service", zap.Error(err))
-	}
-}
+	registerRequestLogging(ng, accessLog)
 
-func registerRoutes(ng *gin.Engine, docDB docdb.DocDB, vmAllowlist VictoriaMetricsAllowlist, validateDashboardToken func(string) bool, consume ConfigGrantConsumer, pprofTokenFile string) {
 	ng.Handle(http.MethodGet, "/health", func(g *gin.Context) {
 		g.JSON(http.StatusOK, Status{Health: true})
 	})
 
-	// The rotating topology token alone grants read access only.
+	// Dashboard-only and diagnostic APIs contain configuration, SQL text, query
+	// plans, and profiles. Keep them behind a credential that is advertised to
+	// Dashboard through the existing PD topology entry.
 	dashboardOnly := ng.Group("")
 	dashboardOnly.Use(requireDashboardAuth(validateDashboardToken))
 	configGroup := dashboardOnly.Group("/config")
-	config.HTTPService(configGroup, ng.Group("/config", requireConfigWrite(validateDashboardToken, consume)), docDB)
+	config.HTTPService(configGroup, docDB)
 	topSQLGroup := dashboardOnly.Group("/topsql")
 	topsql.HTTPService(topSQLGroup)
-	if pprofTokenFile != "" {
-		pprof.RouteRegister(ng.Group("", requireLocalDiagnostic(pprofTokenFile)))
-	}
+	pprof.RouteRegister(dashboardOnly)
 
 	continuousProfilingGroup := dashboardOnly.Group("/continuous_profiling")
 	conprofhttp.HTTPService(continuousProfilingGroup)
@@ -90,6 +73,30 @@ func registerRoutes(ng *gin.Engine, docDB docdb.DocDB, vmAllowlist VictoriaMetri
 		promHandler.ServeHTTP(c.Writer, c.Request)
 	})
 	registerVictoriaMetricsRoutes(ng, vmAllowlist)
+	httpServer = &http.Server{
+		Handler:           ng,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	if err = httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
+		log.Warn("failed to serve http service", zap.Error(err))
+	}
+}
+
+func registerRequestLogging(ng *gin.Engine, accessLog io.Writer) {
+	// Keep the Gin access log columns, using the route template so request
+	// parameters, query strings and private error messages stay out of logs.
+	ng.Use(func(c *gin.Context) {
+		start := time.Now()
+		c.Next()
+		end := time.Now()
+		fmt.Fprintf(accessLog, "[GIN] %s | %3d | %13v | %15s | %-7s %q\n",
+			end.Format("2006/01/02 - 15:04:05"), c.Writer.Status(), end.Sub(start),
+			c.ClientIP(), c.Request.Method, c.FullPath())
+	})
+	ng.Use(gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, cause any) {
+		log.Error("NGM handler panic", zap.String("route", c.FullPath()), zap.String("type", fmt.Sprintf("%T", cause)), zap.Stack("stack"))
+		c.AbortWithStatus(http.StatusInternalServerError)
+	}))
 }
 
 func requireDashboardAuth(validateToken func(string) bool) gin.HandlerFunc {
