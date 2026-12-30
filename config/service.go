@@ -117,9 +117,7 @@ func handleContinueProfilingConfigModify(reqNested map[string]interface{}, docDB
 	}
 
 	err = saveConfigIntoStorage(docDB)
-	if len(changed) > 0 || err != nil {
-		sort.Strings(changed)
-		log.Info("continuous profiling config update", zap.Strings("fields", changed), zap.Bool("saved", err == nil))
-	}
+	sort.Strings(changed)
+	log.Info("continuous profiling config update", zap.Strings("fields", changed), zap.Bool("saved", err == nil))
 	return err
 }
